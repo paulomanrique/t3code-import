@@ -43,6 +43,20 @@ fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
             }
         }
     }
+    // T3 0.1.6 keeps an FTS5 table in sync with triggers; it is not a guarded table.
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(
+      text,
+      content = '',
+      contentless_delete = 1,
+      tokenize = 'trigram remove_diacritics 1'
+    )",
+    )?;
+    for object in objects {
+        if object["type"].as_str() == Some("trigger") {
+            db.execute_batch(object["sql"].as_str().unwrap())?;
+        }
+    }
     db.execute_batch("CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace_root TEXT NOT NULL,deleted_at TEXT);
         INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections',2,0,'2026-10-01T12:00:00.000Z');")?;
     let root = home.base.join("project");
@@ -875,5 +889,154 @@ fn registered_missing_worktree_imports_under_owning_project() -> anyhow::Result<
     assert_eq!(thread["projectId"], project);
     assert_eq!(thread["branch"], "feature/gone");
     assert_eq!(thread["worktreePath"], json!(cwd));
+    Ok(())
+}
+
+// Payload of one existing row of `table`, mutated and re-run through the guard.
+fn mutated_payload(
+    db: &Connection,
+    table: &str,
+    filter: &str,
+    kind: &str,
+    mutate: impl FnOnce(&mut Value),
+) -> anyhow::Result<anyhow::Result<()>> {
+    let raw: String = db.query_row(
+        &format!("SELECT payload_json FROM {table} WHERE {filter} LIMIT 1"),
+        [],
+        |r| r.get(0),
+    )?;
+    let mut value: Value = serde_json::from_str(&raw)?;
+    assert!(guard::validate(kind, &raw).is_ok());
+    mutate(&mut value);
+    Ok(guard::validate(kind, &value.to_string()))
+}
+
+#[test]
+fn t3_0_1_6_payload_fields_are_accepted_exactly_as_observed() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    let thread = |m: &dyn Fn(&mut Value)| {
+        mutated_payload(
+            &db,
+            "orchestration_v2_projection_threads",
+            "1=1",
+            "thread",
+            |v| m(v),
+        )
+    };
+    assert!(thread(&|v| v["guestShare"] = json!(null))?.is_ok());
+    assert!(thread(&|v| v["guestShare"] = json!({"id":"x"}))?.is_err());
+    assert!(thread(&|v| v["guestShare"] = json!("x"))?.is_err());
+    for score in [json!(1), json!(10.22)] {
+        assert!(
+            thread(&|v| v["opens"] = json!({"openedAt":1793000000000u64,"score":score,"picks":[]}))?
+                .is_ok()
+        );
+    }
+    assert!(thread(&|v| v["opens"] = json!({"openedAt":1,"score":1,"picks":["x"]}))?.is_err());
+    assert!(thread(&|v| v["opens"] = json!(null))?.is_err());
+    assert!(thread(&|v| v["opens"] = json!({"openedAt":1,"score":1,"picks":[],"x":1}))?.is_err());
+    assert!(thread(&|v| v["opens"] = json!({"openedAt":1,"picks":[]}))?.is_err());
+
+    let provider = |m: &dyn Fn(&mut Value)| {
+        mutated_payload(
+            &db,
+            "orchestration_v2_projection_provider_threads",
+            "1=1",
+            "provider-thread",
+            |v| m(v),
+        )
+    };
+    assert!(provider(&|v| v["nativeMetadata"] = json!(null))?.is_ok());
+    let budget = json!({"claudeAttachmentBudget":{"bytesUsed":10,"pagesUsed":2}});
+    assert!(provider(&|v| v["nativeMetadata"] = budget.clone())?.is_ok());
+    assert!(
+        provider(&|v| v["nativeMetadata"] = json!({"claudeAttachmentBudget":{"bytesUsed":10}}))?
+            .is_err()
+    );
+    assert!(
+        provider(&|v| v["nativeMetadata"] =
+            json!({"claudeAttachmentBudget":{"bytesUsed":1,"pagesUsed":2,"x":1}}))?
+        .is_err()
+    );
+    let task = json!({"taskId":"budvw28ku","description":"d","awaited":true,"kind":"command"});
+    assert!(provider(&|v| v["pendingBackgroundTasks"] = json!([task.clone()]))?.is_ok());
+    assert!(
+        provider(&|v| v["pendingBackgroundTasks"] =
+            json!([{"taskId":"t","kind":"command","awaited":"yes"}]))?
+        .is_err()
+    );
+
+    let message = |m: &dyn Fn(&mut Value)| {
+        mutated_payload(
+            &db,
+            "orchestration_v2_projection_messages",
+            "1=1",
+            "message",
+            |v| m(v),
+        )
+    };
+    assert!(message(&|v| v["workflowScript"] = json!(false))?.is_ok());
+    assert!(message(&|v| v["workflowScript"] = json!("no"))?.is_err());
+    let item = |m: &dyn Fn(&mut Value)| {
+        mutated_payload(
+            &db,
+            "orchestration_v2_projection_turn_items",
+            "type = 'user_message'",
+            "user_message",
+            |v| m(v),
+        )
+    };
+    assert!(item(&|v| v["workflowScript"] = json!(false))?.is_ok());
+    assert!(item(&|v| v["workflowScript"] = json!(null))?.is_err());
+    Ok(())
+}
+
+#[test]
+fn import_populates_message_search_through_triggers() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    let messages: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        messages >= 2,
+        "fixture should import user and assistant messages"
+    );
+    let indexed: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_message_search",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(indexed, messages);
+    let missing: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_projection_messages m
+         WHERE m.role IN ('user','assistant')
+           AND NOT EXISTS (SELECT 1 FROM orchestration_v2_message_search WHERE rowid = m.rowid)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(missing, 0);
+    let (rowid, text): (i64, String) = db.query_row(
+        "SELECT rowid, json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+         WHERE role='user' LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let word: String = text
+        .split_whitespace()
+        .find(|w| w.chars().count() >= 3)
+        .unwrap()
+        .into();
+    let hit: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH ?1 AND rowid = ?2",
+        params![format!("\"{}\"", word.replace('"', "")), rowid],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hit, 1);
     Ok(())
 }

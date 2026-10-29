@@ -372,6 +372,31 @@ pub struct Thread {
     )]
     pub rollback_failure: Option<Null<RequestFailure>>,
     pub deleted_at: Null<IsoDate>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_share: Option<Null<Never>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opens: Option<Opens>,
+}
+
+/// Uninhabited: a field typed with it only accepts what `Null` allows (null).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Never {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Opens {
+    pub opened_at: u64,
+    pub score: serde_json::Number,
+    /// Only ever observed empty.
+    pub picks: Vec<Never>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +447,12 @@ pub struct BackgroundTask {
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub awaited: Option<bool>,
     pub kind: String,
 }
 
@@ -561,6 +592,19 @@ pub struct NativeMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub item_identity_version: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claude_attachment_budget: Option<AttachmentBudget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentBudget {
+    pub bytes_used: u64,
+    pub pages_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -735,6 +779,12 @@ pub struct Message {
         skip_serializing_if = "Option::is_none"
     )]
     pub delegated_completion: Option<DelegatedCompletion>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_script: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -804,6 +854,12 @@ pub struct UserItem {
     )]
     pub context: Option<Context>,
     pub attachments: Vec<Attachment>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_script: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
