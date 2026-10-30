@@ -1011,6 +1011,19 @@ fn t3_0_1_6_payload_fields_are_accepted_exactly_as_observed() -> anyhow::Result<
             json!([{"taskId":"t","kind":"command","awaited":"yes"}]))?
         .is_err()
     );
+    // A task started by a subagent names its parent (0.1.6-nightly.20261030).
+    assert!(
+        provider(&|v| v["pendingBackgroundTasks"] =
+            json!([{"taskId":"t","description":"d","parentTaskId":"a0922cf627e9fd1dd","kind":"command"}]))?
+        .is_ok()
+    );
+    for parent in [json!(null), json!(1)] {
+        assert!(
+            provider(&|v| v["pendingBackgroundTasks"] =
+                json!([{"taskId":"t","parentTaskId":parent,"kind":"command"}]))?
+            .is_err()
+        );
+    }
 
     let message = |m: &dyn Fn(&mut Value)| {
         mutated_payload(

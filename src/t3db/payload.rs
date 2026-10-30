@@ -474,6 +474,12 @@ pub struct BackgroundTask {
         skip_serializing_if = "Option::is_none"
     )]
     pub awaited: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_task_id: Option<String>,
     pub kind: String,
 }
 
