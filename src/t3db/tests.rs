@@ -959,6 +959,29 @@ fn t3_0_1_6_payload_fields_are_accepted_exactly_as_observed() -> anyhow::Result<
     assert!(thread(&|v| v["opens"] = json!(null))?.is_err());
     assert!(thread(&|v| v["opens"] = json!({"openedAt":1,"score":1,"picks":[],"x":1}))?.is_err());
     assert!(thread(&|v| v["opens"] = json!({"openedAt":1,"picks":[]}))?.is_err());
+    // 0.1.6-nightly.20261030: a PR link keeps its last watch as `endedWatch`.
+    let watch = json!({"startedAt":"2026-10-30T14:34:16.726Z","headSha":"1b571f8","failedChecks":[],
+        "passed":true,"passedChecks":["CodeRabbit"],"owedChecks":[],"remarksThrough":"2026-10-30T14:39:12Z",
+        "remarkIds":["IC_x"],"conflicting":false,"wakes":0,"checksAwaitedSince":null});
+    let link = |extra: Value| {
+        let mut link = json!({"host":"github.com","repository":"o/r","number":1,"url":"https://github.com/o/r/pull/1",
+            "source":"created","linkedAt":"2026-10-30T13:53:50.542Z","snapshot":null,"stack":null});
+        link.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!([link])
+    };
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"endedWatch":watch.clone()})))?.is_ok());
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"watch":watch.clone()})))?.is_ok());
+    let mut awaited = watch.clone();
+    awaited["checksAwaitedSince"] = json!("2026-10-30T14:35:00.000Z");
+    awaited["owedChecks"] = json!(["CodeRabbit"]);
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"endedWatch":awaited.clone()})))?.is_ok());
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"endedWatch":null})))?.is_err());
+    let mut extra = watch.clone();
+    extra["surprise"] = json!(1);
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"endedWatch":extra.clone()})))?.is_err());
+    let mut bad = watch.clone();
+    bad["owedChecks"] = json!([1]);
+    assert!(thread(&|v| v["pullRequests"] = link(json!({"endedWatch":bad.clone()})))?.is_err());
 
     let provider = |m: &dyn Fn(&mut Value)| {
         mutated_payload(

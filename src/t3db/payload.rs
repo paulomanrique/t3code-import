@@ -178,6 +178,20 @@ pub struct PrWatch {
     pub remark_ids: Vec<String>,
     pub conflicting: bool,
     pub wakes: u64,
+    // T3 0.1.6-nightly.20261030: only `[]` and `null` observed so far; typed like
+    // their siblings (`failedChecks`, `startedAt`).
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owed_checks: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checks_awaited_since: Option<Null<IsoDate>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +211,13 @@ pub struct PrLink {
         skip_serializing_if = "Option::is_none"
     )]
     pub watch: Option<PrWatch>,
+    /// The last watch, kept once it ends.
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ended_watch: Option<PrWatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -313,3 +313,15 @@ type = "table"
 name = "orchestration_v2_message_search"
 tbl_name = "orchestration_v2_message_search"
 sql = "CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(\n      text,\n      content = '',\n      contentless_delete = 1,\n      tokenize = 'trigram remove_diacritics 1'\n    )"
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_active_ordinal_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_active_ordinal_idx\n    ON orchestration_v2_projection_turn_items(thread_id, ordinal, turn_item_id)\n    WHERE status IN ('pending', 'running', 'waiting')\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_active_run_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_active_run_idx\n    ON orchestration_v2_projection_turn_items(thread_id, run_id)\n    WHERE status IN ('pending', 'running', 'waiting')\n  "
