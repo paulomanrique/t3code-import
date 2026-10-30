@@ -43,15 +43,7 @@ fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
             }
         }
     }
-    // T3 0.1.6 keeps an FTS5 table in sync with triggers; it is not a guarded table.
-    db.execute_batch(
-        "CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(
-      text,
-      content = '',
-      contentless_delete = 1,
-      tokenize = 'trigram remove_diacritics 1'
-    )",
-    )?;
+    // Triggers last: T3 0.1.6's keep the FTS5 search table (created above) in sync.
     for object in objects {
         if object["type"].as_str() == Some("trigger") {
             db.execute_batch(object["sql"].as_str().unwrap())?;
@@ -445,6 +437,35 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
     assert_eq!(rows, 0);
     Ok(())
 }
+#[test]
+fn message_search_drift_fail_closed() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let Some((_dir, home)) = database_for_tests()? else {
+        return Ok(());
+    };
+    let db = Connection::open(home.db_path())?;
+    // The import writes to the search table through T3's triggers, so a different
+    // definition (another table kind, other FTS options) has to stop it too.
+    for replacement in [
+        "CREATE TABLE orchestration_v2_message_search(text TEXT)",
+        "CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(text, tokenize = 'unicode61')",
+    ] {
+        db.execute_batch(&format!(
+            "DROP TABLE orchestration_v2_message_search; {replacement};"
+        ))?;
+        let report = check(&home)?;
+        assert!(!report.ok(), "{replacement}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.location == "sqlite_master.orchestration_v2_message_search"),
+            "{replacement}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     let _closed = ClosedInventory::new();

@@ -307,3 +307,9 @@ type = "index"
 name = "orchestration_v2_projection_turn_items_waiting_link_idx"
 tbl_name = "orchestration_v2_projection_turn_items"
 sql = "CREATE INDEX orchestration_v2_projection_turn_items_waiting_link_idx\n    ON orchestration_v2_projection_turn_items(thread_id, updated_at DESC, turn_item_id DESC)\n    WHERE type = 'link_request' AND status = 'waiting'\n  "
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_message_search"
+tbl_name = "orchestration_v2_message_search"
+sql = "CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(\n      text,\n      content = '',\n      contentless_delete = 1,\n      tokenize = 'trigram remove_diacritics 1'\n    )"

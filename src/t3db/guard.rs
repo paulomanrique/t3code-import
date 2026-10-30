@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use sysinfo::{Pid, System};
 
 const GITHUB_REPO: &str = "paulomanrique/t3code-import";
-pub(super) const TABLES: [&str; 8] = [
+pub(super) const TABLES: [&str; 9] = [
     "orchestration_events",
     "orchestration_v2_projection_threads",
     "orchestration_v2_projection_messages",
@@ -16,6 +16,9 @@ pub(super) const TABLES: [&str; 8] = [
     "orchestration_v2_turn_item_positions",
     "provider_session_runtime",
     "orchestration_v2_projection_metadata",
+    // Written to by T3's triggers on projection_messages during an import. Its
+    // FTS5 shadow tables are internal to the module and stay unguarded.
+    "orchestration_v2_message_search",
 ];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
