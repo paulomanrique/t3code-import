@@ -858,6 +858,25 @@ fi
         );
     }
     #[test]
+    fn opencode_v2_deletion_is_blocked_even_if_legacy_session_exists() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let r = roots(d.path());
+        std::fs::create_dir_all(&r.opencode)?;
+        let path = r.opencode.join("opencode.db");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE session (id TEXT, parent_id TEXT); CREATE TABLE session_v2 (id TEXT); INSERT INTO session VALUES ('ses_test', NULL); INSERT INTO session_v2 VALUES ('ses_test');")?;
+        drop(db);
+        let s = session(Provider::OpenCode, path);
+        let error = plan_opencode(&r, &s, PathBuf::from("/fake/opencode")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("OpenCode 2 session deletion is not supported")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn opencode_counts_text_messages_like_scanner() {
         let json = serde_json::json!({"messages":[
             {"info":{"role":"user"},"parts":[{"type":"text","text":"hello"},{"type":"text","text":"again"}]},

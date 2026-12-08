@@ -66,6 +66,27 @@ struct SchemaObject {
     sql: String,
 }
 
+// Exact DDL fingerprints from the T3 0.1.8 message search migration. These
+// objects are optional for older T3 databases, but arbitrary triggers or
+// expression indexes are never accepted. Search triggers and the FTS table
+// must appear together.
+const T3_018_OBJECTS: &[(&str, &str, &str, &str)] = &[
+    ("orchestration_v2_message_search_insert", "trigger", "orchestration_v2_projection_messages", "7370909764fd1225b40473ba077f77c0ca5b27facd5df8c985fff07b9460c37f"),
+    ("orchestration_v2_message_search_update", "trigger", "orchestration_v2_projection_messages", "d7d502e6ad6f2a972bc355379b8ef19bd0e71531c2325e0f535011955baff6dc"),
+    ("orchestration_v2_message_search_delete", "trigger", "orchestration_v2_projection_messages", "2014904268b444d8e0b6612f5b0e16492696cb4571cda6ee2ce026b55063ad94"),
+    ("orchestration_v2_projection_threads_subagent_result_idx", "index", "orchestration_v2_projection_threads", "4288650048e1da1aec2f05368965c220a4f1b1203351069ac41802b62ae80348"),
+    ("orchestration_v2_projection_turn_items_active_ordinal_idx", "index", "orchestration_v2_projection_turn_items", "77bdc81757f4ec714728d16f5d00aa539fd98db0ece9ce96a1c1bd6e90f19766"),
+    ("orchestration_v2_projection_turn_items_active_run_idx", "index", "orchestration_v2_projection_turn_items", "ab7ef923d862b8242e695c95c343bbbe6f58eb573bd0281dd0a3621e2675ba10"),
+];
+const SEARCH_TABLE_HASH: &str = "013778edcc23c7b2820476f4f42537fe0012da0bbe5dcb08152408ccab6653bc";
+
+fn matches_t3_018(name: &str, actual: &(String, String, String)) -> bool {
+    T3_018_OBJECTS.iter().any(|(n, kind, table, hash)| {
+        name == *n && actual.0 == *kind && actual.1 == *table
+            && hex::encode(Sha256::digest(actual.2.as_bytes())) == *hash
+    })
+}
+
 /// Ignore SQL layout and keyword case, preserving quoted identifiers and literals.
 fn normalized(sql: &str) -> String {
     let mut result = String::new();
@@ -407,6 +428,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         // triggers still stop the import.
         let plain_index = |o: &(String, String, String)| o.0 == "index" && o.2.starts_with("create index ");
         match (want, have) {
+            (None, Some(new)) if matches_t3_018(name, new) => continue,
             (None, Some(new)) if plain_index(new) && harmless_index(db, name, &new.2) => {
                 report.warnings.push(format!("T3 added an index this version doesn't know yet: {name} on {}", new.1));
                 continue;
@@ -427,6 +449,26 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
             expected: describe(want),
             actual: describe(have),
         });
+    }
+    let search_sql: Option<String> = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='orchestration_v2_message_search'",
+        [], |r| r.get(0),
+    ).optional()?;
+    let search_triggers = T3_018_OBJECTS[..3].iter().filter(|(name, _, _, _)| actual.contains_key(*name)).count();
+    if search_sql.is_some() || search_triggers > 0 {
+        let valid_table = search_sql.as_deref().is_some_and(|sql|
+            hex::encode(Sha256::digest(normalized(sql).as_bytes())) == SEARCH_TABLE_HASH);
+        let unexpected_search_objects: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE tbl_name GLOB 'orchestration_v2_message_search*' AND (type='trigger' OR (type='index' AND sql IS NOT NULL))",
+            [], |r| r.get(0),
+        )?;
+        if !valid_table || search_triggers != 3 || unexpected_search_objects != 0 {
+            report.findings.push(GuardFinding {
+                location: "orchestration_v2_message_search".into(),
+                expected: "known search table and all three search triggers, with no extra search-table triggers or indexes".into(),
+                actual: "missing or changed search table/trigger or unexpected search-table object".into(),
+            });
+        }
     }
     if report.findings.is_empty() {
         let version: Option<i64> = db.query_row("SELECT schema_version FROM orchestration_v2_projection_metadata WHERE projection_name='thread-projections'", [], |r| r.get(0)).optional()?;
