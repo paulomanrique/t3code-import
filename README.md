@@ -24,7 +24,7 @@ Threads already in T3 are hidden; turn on **Show threads already in T3** to see 
 
 T3 has to be closed while threads are written. If it's running, the dialog shows what is open and offers **Close T3**: a background service (launchd on macOS, systemd on Linux) is stopped and started again when the import ends, and the app is closed. If you cancel after closing it, a bar at the top lets you start the service again.
 
-**Delete** moves the selected sessions to the system Trash, where you can restore them. T3 isn't changed. OpenCode keeps sessions in its own database, so those are exported with `opencode export` first (bring one back with `opencode import <file>`) and then removed with `opencode session delete`.
+**Delete** moves the selected sessions to the system Trash, where you can restore them. T3 isn't changed. OpenCode 1 database sessions are exported with `opencode export` first (bring one back with `opencode import <file>`) and then removed with `opencode session delete`. Deletion of OpenCode 2 sessions is disabled; delete those from OpenCode instead.
 
 ### Command line
 
@@ -48,7 +48,7 @@ t3-import-cli import claude:<session-id> --close-t3
 
 ## What gets imported
 
-The complete user and assistant text of each conversation. Tool calls and their output aren't imported yet. Imported messages have no checkpoints, so you can't revert or fork from points inside the imported history; everything after the import works normally. T3's own importer has the same limitation.
+The complete user and assistant text of each conversation. OpenCode 1 and 2 databases are supported; when both contain a session, OpenCode 2 takes precedence. If a V2 database exists, sessions found only in the older storage are shown as non-resumable: they may have been deleted from V2. For OpenCode 2, the message count is calculated when the conversation is loaded, not during the initial scan. Tool calls and their output aren't imported yet. Imported messages have no checkpoints, so you can't revert or fork from points inside the imported history; everything after the import works normally. T3's own importer has the same limitation.
 
 ## Install
 

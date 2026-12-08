@@ -16,6 +16,10 @@ pub trait Scanner: Send + Sync {
     fn scan(&self) -> anyhow::Result<Vec<SessionSummary>>;
     /// Loads the complete text history of one session returned by [`Scanner::scan`].
     fn load(&self, summary: &SessionSummary) -> anyhow::Result<Transcript>;
+    /// Load selected transcripts, allowing scanners to share a consistent snapshot.
+    fn load_many(&self, summaries: &[SessionSummary]) -> anyhow::Result<Vec<Transcript>> {
+        summaries.iter().map(|summary| self.load(summary)).collect()
+    }
 }
 
 /// Where each CLI keeps its sessions. Defaults honor the CLIs' own env overrides.
