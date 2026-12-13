@@ -24,9 +24,13 @@ fn database_copy() -> anyhow::Result<Option<(tempfile::TempDir, T3Home)>> {
     let home = T3Home::detect(Some(dir.path().into()))?;
     Ok(Some((dir, home)))
 }
-// The fixture uses the exact guarded DDL, with only the read-only project catalog
-// added separately (T3's project projection is outside the guarded thread schema).
+// The fixture uses the exact guarded DDL of one era, with only the read-only project
+// catalog added separately (T3's project projection is outside the guarded thread
+// schema). Triggers come last, once every table they touch exists.
 fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
+    fixture_database_for("0.1.17")
+}
+fn fixture_database_for(era: &str) -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("userdata"))?;
     let home = T3Home {
@@ -35,10 +39,16 @@ fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let db = Connection::open(home.db_path())?;
     let known: toml::Value = toml::from_str(include_str!("../../known_schemas.toml"))?;
     let objects = known["objects"].as_array().unwrap();
-    for kind in ["table", "index"] {
+    // A trigger on the counts table names the runs projection, which T3 owns.
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY);")?;
+    for kind in ["table", "index", "trigger"] {
         for object in objects {
             let sql = object["sql"].as_str().unwrap();
-            if object["type"].as_str() == Some(kind) && !sql.is_empty() {
+            let in_era = object
+                .get("era")
+                .and_then(|e| e.as_str())
+                .is_none_or(|e| e == era);
+            if in_era && object["type"].as_str() == Some(kind) && !sql.is_empty() {
                 db.execute_batch(sql)?;
             }
         }
@@ -88,6 +98,47 @@ fn reproducible_fixture_imports_without_installed_t3() -> anyhow::Result<()> {
     let again = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
     assert!(again.imported.is_empty());
     assert_eq!(again.skipped.len(), 1);
+    Ok(())
+}
+#[test]
+fn current_shape_keeps_search_and_counts_in_step() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database_for("0.1.17")?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    let req = request(&home, Provider::Grok, "fixture-counts")?;
+    let id = thread_id_for("grok", "fixture-counts");
+    import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    let db = guard::readonly(&home)?;
+    // T3's own triggers maintain these; the writer must not need to know about them.
+    let counted: i64 = db.query_row(
+        "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(counted, 2);
+    let indexed: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_message_search s JOIN orchestration_v2_projection_messages m ON m.rowid=s.rowid WHERE orchestration_v2_message_search MATCH 'Synthetic' AND m.thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(indexed, 2);
+    // A copy with a counts trigger missing or altered must not be written to.
+    drop(db);
+    Connection::open(home.db_path())?
+        .execute_batch("DROP TRIGGER orchestration_v2_turn_item_counts_insert")?;
+    assert!(!check(&home)?.ok());
+    Ok(())
+}
+#[test]
+fn pre_0_1_17_shape_is_still_accepted() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database_for("legacy")?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    let req = request(&home, Provider::Grok, "fixture-legacy")?;
+    let done = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    assert_eq!(done.imported, vec![thread_id_for("grok", "fixture-legacy")]);
     Ok(())
 }
 fn no_database() -> anyhow::Result<()> {
@@ -466,7 +517,9 @@ fn missing_search_trigger_fails_closed() -> anyhow::Result<()> {
         report
             .findings
             .iter()
-            .any(|f| f.location == "orchestration_v2_message_search")
+            .any(|f| f.location.contains("message_search")),
+        "{}",
+        findings(&report)
     );
     Ok(())
 }

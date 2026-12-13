@@ -17,6 +17,47 @@ pub(super) const TABLES: [&str; 8] = [
     "provider_session_runtime",
     "orchestration_v2_projection_metadata",
 ];
+/// T3 0.1.17 also fills these as a side effect of the writes: the search index
+/// (through triggers on messages) and two counts tables (through triggers on turn
+/// items, then on the first counts table). Their triggers can fail or change a
+/// write, so they are checked like the tables written directly.
+const CURRENT_TABLES: [&str; 11] = [
+    "orchestration_events",
+    "orchestration_v2_projection_threads",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_provider_threads",
+    "orchestration_v2_turn_item_positions",
+    "provider_session_runtime",
+    "orchestration_v2_projection_metadata",
+    "orchestration_v2_message_search",
+    "orchestration_v2_projection_turn_item_counts",
+    "orchestration_v2_projection_thread_item_counts",
+];
+
+/// A database shape this build knows how to write to. A database is accepted
+/// when it matches one era exactly. `known_schemas.toml` objects name the era
+/// they belong to; objects without one belong to every era.
+struct Era {
+    name: &'static str,
+    tables: &'static [&'static str],
+    /// Before T3 0.1.17, T3 0.1.8 added optional search objects. They are
+    /// accepted by fingerprint (`T3_018_OBJECTS`) instead of being listed.
+    fingerprinted_search: bool,
+}
+/// Newest first: a database that matches none is reported against the first era.
+const ERAS: [Era; 2] = [
+    Era {
+        name: "0.1.17",
+        tables: &CURRENT_TABLES,
+        fingerprinted_search: false,
+    },
+    Era {
+        name: "legacy",
+        tables: &TABLES,
+        fingerprinted_search: true,
+    },
+];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("open T3 database read-only")
@@ -63,6 +104,8 @@ struct SchemaObject {
     #[serde(rename = "type")]
     kind: String,
     tbl_name: String,
+    #[serde(default)]
+    era: Option<String>,
     sql: String,
 }
 
@@ -71,18 +114,50 @@ struct SchemaObject {
 // expression indexes are never accepted. Search triggers and the FTS table
 // must appear together.
 const T3_018_OBJECTS: &[(&str, &str, &str, &str)] = &[
-    ("orchestration_v2_message_search_insert", "trigger", "orchestration_v2_projection_messages", "7370909764fd1225b40473ba077f77c0ca5b27facd5df8c985fff07b9460c37f"),
-    ("orchestration_v2_message_search_update", "trigger", "orchestration_v2_projection_messages", "d7d502e6ad6f2a972bc355379b8ef19bd0e71531c2325e0f535011955baff6dc"),
-    ("orchestration_v2_message_search_delete", "trigger", "orchestration_v2_projection_messages", "2014904268b444d8e0b6612f5b0e16492696cb4571cda6ee2ce026b55063ad94"),
-    ("orchestration_v2_projection_threads_subagent_result_idx", "index", "orchestration_v2_projection_threads", "4288650048e1da1aec2f05368965c220a4f1b1203351069ac41802b62ae80348"),
-    ("orchestration_v2_projection_turn_items_active_ordinal_idx", "index", "orchestration_v2_projection_turn_items", "77bdc81757f4ec714728d16f5d00aa539fd98db0ece9ce96a1c1bd6e90f19766"),
-    ("orchestration_v2_projection_turn_items_active_run_idx", "index", "orchestration_v2_projection_turn_items", "ab7ef923d862b8242e695c95c343bbbe6f58eb573bd0281dd0a3621e2675ba10"),
+    (
+        "orchestration_v2_message_search_insert",
+        "trigger",
+        "orchestration_v2_projection_messages",
+        "7370909764fd1225b40473ba077f77c0ca5b27facd5df8c985fff07b9460c37f",
+    ),
+    (
+        "orchestration_v2_message_search_update",
+        "trigger",
+        "orchestration_v2_projection_messages",
+        "d7d502e6ad6f2a972bc355379b8ef19bd0e71531c2325e0f535011955baff6dc",
+    ),
+    (
+        "orchestration_v2_message_search_delete",
+        "trigger",
+        "orchestration_v2_projection_messages",
+        "2014904268b444d8e0b6612f5b0e16492696cb4571cda6ee2ce026b55063ad94",
+    ),
+    (
+        "orchestration_v2_projection_threads_subagent_result_idx",
+        "index",
+        "orchestration_v2_projection_threads",
+        "4288650048e1da1aec2f05368965c220a4f1b1203351069ac41802b62ae80348",
+    ),
+    (
+        "orchestration_v2_projection_turn_items_active_ordinal_idx",
+        "index",
+        "orchestration_v2_projection_turn_items",
+        "77bdc81757f4ec714728d16f5d00aa539fd98db0ece9ce96a1c1bd6e90f19766",
+    ),
+    (
+        "orchestration_v2_projection_turn_items_active_run_idx",
+        "index",
+        "orchestration_v2_projection_turn_items",
+        "ab7ef923d862b8242e695c95c343bbbe6f58eb573bd0281dd0a3621e2675ba10",
+    ),
 ];
 const SEARCH_TABLE_HASH: &str = "013778edcc23c7b2820476f4f42537fe0012da0bbe5dcb08152408ccab6653bc";
 
 fn matches_t3_018(name: &str, actual: &(String, String, String)) -> bool {
     T3_018_OBJECTS.iter().any(|(n, kind, table, hash)| {
-        name == *n && actual.0 == *kind && actual.1 == *table
+        name == *n
+            && actual.0 == *kind
+            && actual.1 == *table
             && hex::encode(Sha256::digest(actual.2.as_bytes())) == *hash
     })
 }
@@ -130,7 +205,10 @@ fn normalized(sql: &str) -> String {
 /// the filter) could raise an error on insert, so it isn't accepted blindly.
 fn harmless_index(db: &Connection, name: &str, normalized_sql: &str) -> bool {
     let columns_only = db
-        .prepare(&format!("PRAGMA index_xinfo(\"{}\")", name.replace('"', "\"\"")))
+        .prepare(&format!(
+            "PRAGMA index_xinfo(\"{}\")",
+            name.replace('"', "\"\"")
+        ))
         .and_then(|mut stmt| {
             stmt.query_map([], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(5)?)))?
                 .collect::<rusqlite::Result<Vec<(i64, i64)>>>()
@@ -142,7 +220,10 @@ fn harmless_index(db: &Connection, name: &str, normalized_sql: &str) -> bool {
 
 /// The text after the column list is empty or `where a='x' and b=2 …`.
 fn simple_filter(sql: &str) -> bool {
-    let Some(open) = sql.find(" on ").and_then(|on| sql[on..].find('(').map(|i| on + i)) else {
+    let Some(open) = sql
+        .find(" on ")
+        .and_then(|on| sql[on..].find('(').map(|i| on + i))
+    else {
         return false;
     };
     let Some(close) = sql[open..].find(')').map(|i| open + i) else {
@@ -157,7 +238,10 @@ fn simple_filter(sql: &str) -> bool {
     };
     loop {
         rest = rest.trim_start();
-        let ident = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+        let ident = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
         if ident == 0 {
             return false;
         }
@@ -207,11 +291,16 @@ pub(super) fn running(home: &T3Home) -> anyhow::Result<Vec<String>> {
     if let Some(inventory) = TEST_PROCESSES.with(|v| v.borrow().clone()) {
         return Ok(inventory);
     }
-    Ok(running_pids(home, &System::new_all())?.into_values().collect())
+    Ok(running_pids(home, &System::new_all())?
+        .into_values()
+        .collect())
 }
 
 /// PIDs of T3 processes using `home`, with a description safe to show.
-pub(super) fn running_pids(home: &T3Home, processes: &System) -> anyhow::Result<BTreeMap<u64, String>> {
+pub(super) fn running_pids(
+    home: &T3Home,
+    processes: &System,
+) -> anyhow::Result<BTreeMap<u64, String>> {
     let mut found = BTreeMap::new();
     for path in [
         home.userdata().join("server-runtime.json"),
@@ -277,7 +366,11 @@ pub(super) fn t3_processes(home: &T3Home, processes: &System) -> BTreeMap<u64, u
         .iter()
         .filter(|(pid, _)| pid.as_u32() != std::process::id())
         .filter(|(_, process)| {
-            let argv: Vec<String> = process.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            let argv: Vec<String> = process
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
             process_for_home(process.exe(), &argv, home, default_home.as_deref())
         })
         .map(|(pid, process)| (u64::from(pid.as_u32()), process.start_time()))
@@ -390,86 +483,28 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         ..Default::default()
     };
     let known: Known = toml::from_str(include_str!("../../known_schemas.toml"))?;
-    let expected: BTreeMap<_, _> = known
-        .objects
-        .into_iter()
-        .map(|o| (o.name, (o.kind, o.tbl_name, normalized(&o.sql))))
-        .collect();
-    let mut stmt =
-        db.prepare("SELECT name,type,tbl_name,coalesce(sql,'') FROM sqlite_master ORDER BY name")?;
-    let actual: BTreeMap<_, _> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    normalized(&r.get::<_, String>(3)?),
-                ),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(_, (_, table, _))| TABLES.contains(&table.as_str()))
-        .collect();
-    for name in expected
-        .keys()
-        .chain(actual.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let (want, have) = (expected.get(name), actual.get(name));
-        if want == have {
-            continue;
+    let mut best: Option<SchemaOutcome> = None;
+    for era in &ERAS {
+        let outcome = compare_schema(db, &known.objects, era)?;
+        let better = best
+            .as_ref()
+            .is_none_or(|b| outcome.findings.len() < b.findings.len());
+        let done = outcome.findings.is_empty();
+        if better {
+            best = Some(outcome);
         }
-        // A plain index only speeds up T3's reads, and T3 nightlies add them often.
-        // Dropping one can't affect writes. A new one passes when it can't make an
-        // INSERT fail either: plain columns, at most an equality filter (see
-        // `harmless_index`). Expression indexes, unique indexes, tables and
-        // triggers still stop the import.
-        let plain_index = |o: &(String, String, String)| o.0 == "index" && o.2.starts_with("create index ");
-        match (want, have) {
-            (None, Some(new)) if matches_t3_018(name, new) => continue,
-            (None, Some(new)) if plain_index(new) && harmless_index(db, name, &new.2) => {
-                report.warnings.push(format!("T3 added an index this version doesn't know yet: {name} on {}", new.1));
-                continue;
-            }
-            (Some(old), None) if plain_index(old) => {
-                report.warnings.push(format!("T3 dropped an index: {name} on {}", old.1));
-                continue;
-            }
-            _ => {}
-        }
-        let describe = |o: Option<&(String, String, String)>| match o {
-            Some((kind, table, sql)) if sql.is_empty() => format!("{kind} on {table}"),
-            Some((_, _, sql)) => sql.clone(),
-            None => "nothing".to_string(),
-        };
-        report.findings.push(GuardFinding {
-            location: format!("sqlite_master.{name}"),
-            expected: describe(want),
-            actual: describe(have),
-        });
-    }
-    let search_sql: Option<String> = db.query_row(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='orchestration_v2_message_search'",
-        [], |r| r.get(0),
-    ).optional()?;
-    let search_triggers = T3_018_OBJECTS[..3].iter().filter(|(name, _, _, _)| actual.contains_key(*name)).count();
-    if search_sql.is_some() || search_triggers > 0 {
-        let valid_table = search_sql.as_deref().is_some_and(|sql|
-            hex::encode(Sha256::digest(normalized(sql).as_bytes())) == SEARCH_TABLE_HASH);
-        let unexpected_search_objects: i64 = db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE tbl_name GLOB 'orchestration_v2_message_search*' AND (type='trigger' OR (type='index' AND sql IS NOT NULL))",
-            [], |r| r.get(0),
-        )?;
-        if !valid_table || search_triggers != 3 || unexpected_search_objects != 0 {
-            report.findings.push(GuardFinding {
-                location: "orchestration_v2_message_search".into(),
-                expected: "known search table and all three search triggers, with no extra search-table triggers or indexes".into(),
-                actual: "missing or changed search table/trigger or unexpected search-table object".into(),
-            });
+        if done {
+            break;
         }
     }
+    let SchemaOutcome {
+        findings,
+        warnings,
+        actual,
+        era,
+    } = best.expect("at least one era");
+    report.findings.extend(findings);
+    report.warnings.extend(warnings);
     if report.findings.is_empty() {
         let version: Option<i64> = db.query_row("SELECT schema_version FROM orchestration_v2_projection_metadata WHERE projection_name='thread-projections'", [], |r| r.get(0)).optional()?;
         if version != Some(2) {
@@ -495,7 +530,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
-            "T3 version: {}\nSchema fingerprint: {fingerprint}\n\n{findings}",
+            "T3 version: {}\nSchema fingerprint: {fingerprint}\nClosest known schema: {era}\n\n{findings}",
             t3_version(home)
         );
         report.issue_url = Some(format!(
@@ -505,6 +540,138 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         ));
     }
     Ok(report)
+}
+
+type SchemaEntry = (String, String, String);
+
+struct SchemaOutcome {
+    findings: Vec<GuardFinding>,
+    warnings: Vec<String>,
+    actual: BTreeMap<String, SchemaEntry>,
+    era: &'static str,
+}
+
+/// Compares the database's guarded objects with what one era expects.
+fn compare_schema(
+    db: &Connection,
+    objects: &[SchemaObject],
+    era: &Era,
+) -> anyhow::Result<SchemaOutcome> {
+    let mut outcome = SchemaOutcome {
+        findings: Vec::new(),
+        warnings: Vec::new(),
+        actual: BTreeMap::new(),
+        era: era.name,
+    };
+    let expected: BTreeMap<&str, SchemaEntry> = objects
+        .iter()
+        .filter(|o| o.era.as_deref().is_none_or(|e| e == era.name))
+        .map(|o| {
+            (
+                o.name.as_str(),
+                (o.kind.clone(), o.tbl_name.clone(), normalized(&o.sql)),
+            )
+        })
+        .collect();
+    let mut stmt =
+        db.prepare("SELECT name,type,tbl_name,coalesce(sql,'') FROM sqlite_master ORDER BY name")?;
+    let actual: BTreeMap<String, SchemaEntry> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    normalized(&r.get::<_, String>(3)?),
+                ),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, (_, table, _))| era.tables.contains(&table.as_str()))
+        .collect();
+    for name in expected
+        .keys()
+        .copied()
+        .chain(actual.keys().map(String::as_str))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let (want, have) = (expected.get(name), actual.get(name));
+        if want == have {
+            continue;
+        }
+        // A plain index only speeds up T3's reads, and T3 nightlies add them often.
+        // Dropping one can't affect writes. A new one passes when it can't make an
+        // INSERT fail either: plain columns, at most an equality filter (see
+        // `harmless_index`). Expression indexes, unique indexes, tables and
+        // triggers still stop the import.
+        let plain_index = |o: &SchemaEntry| o.0 == "index" && o.2.starts_with("create index ");
+        match (want, have) {
+            (None, Some(new)) if era.fingerprinted_search && matches_t3_018(name, new) => continue,
+            (None, Some(new)) if plain_index(new) && harmless_index(db, name, &new.2) => {
+                outcome.warnings.push(format!(
+                    "T3 added an index this version doesn't know yet: {name} on {}",
+                    new.1
+                ));
+                continue;
+            }
+            (Some(old), None) if plain_index(old) => {
+                outcome
+                    .warnings
+                    .push(format!("T3 dropped an index: {name} on {}", old.1));
+                continue;
+            }
+            _ => {}
+        }
+        let describe = |o: Option<&SchemaEntry>| match o {
+            Some((kind, table, sql)) if sql.is_empty() => format!("{kind} on {table}"),
+            Some((_, _, sql)) => sql.clone(),
+            None => "nothing".to_string(),
+        };
+        outcome.findings.push(GuardFinding {
+            location: format!("sqlite_master.{name}"),
+            expected: describe(want),
+            actual: describe(have),
+        });
+    }
+    if era.fingerprinted_search {
+        check_fingerprinted_search(db, &actual, &mut outcome.findings)?;
+    }
+    outcome.actual = actual;
+    Ok(outcome)
+}
+
+/// T3 0.1.8's search table and triggers must appear together, unchanged.
+fn check_fingerprinted_search(
+    db: &Connection,
+    actual: &BTreeMap<String, SchemaEntry>,
+    findings: &mut Vec<GuardFinding>,
+) -> anyhow::Result<()> {
+    let search_sql: Option<String> = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='orchestration_v2_message_search'",
+        [], |r| r.get(0),
+    ).optional()?;
+    let search_triggers = T3_018_OBJECTS[..3]
+        .iter()
+        .filter(|(name, _, _, _)| actual.contains_key(*name))
+        .count();
+    if search_sql.is_some() || search_triggers > 0 {
+        let valid_table = search_sql.as_deref().is_some_and(|sql| {
+            hex::encode(Sha256::digest(normalized(sql).as_bytes())) == SEARCH_TABLE_HASH
+        });
+        let unexpected_search_objects: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE tbl_name GLOB 'orchestration_v2_message_search*' AND (type='trigger' OR (type='index' AND sql IS NOT NULL))",
+            [], |r| r.get(0),
+        )?;
+        if !valid_table || search_triggers != 3 || unexpected_search_objects != 0 {
+            findings.push(GuardFinding {
+                location: "orchestration_v2_message_search".into(),
+                expected: "known search table and all three search triggers, with no extra search-table triggers or indexes".into(),
+                actual: "missing or changed search table/trigger or unexpected search-table object".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn t3_version(home: &T3Home) -> String {
@@ -949,18 +1116,28 @@ mod index_tests {
 
     fn tolerated(ddl: &str, name: &str) -> bool {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE t(a TEXT, b TEXT, c INTEGER);").unwrap();
+        db.execute_batch("CREATE TABLE t(a TEXT, b TEXT, c INTEGER);")
+            .unwrap();
         db.execute_batch(ddl).unwrap();
-        let sql: String =
-            db.query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| r.get(0)).unwrap();
+        let sql: String = db
+            .query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .unwrap();
         harmless_index(&db, name, &normalized(&sql))
     }
 
     #[test]
     fn only_column_indexes_with_equality_filters_pass() {
         assert!(tolerated("CREATE INDEX i ON t(a, b DESC)", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' AND c = 2", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'it''s and more'", "i"));
+        assert!(tolerated(
+            "CREATE INDEX i ON t(a) WHERE b = 'x' AND c = 2",
+            "i"
+        ));
+        assert!(tolerated(
+            "CREATE INDEX i ON t(a) WHERE b = 'it''s and more'",
+            "i"
+        ));
         // The index T3 0.0.46 added.
         assert!(tolerated(
             "CREATE INDEX i ON t(a, b DESC, c DESC)\n    WHERE a = 'error' AND b = 'failed'\n",
@@ -969,7 +1146,10 @@ mod index_tests {
         // Expressions can raise errors on insert.
         assert!(!tolerated("CREATE INDEX i ON t(abs(c))", "i"));
         assert!(!tolerated("CREATE INDEX i ON t(a) WHERE abs(c) > 0", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' OR c = 1", "i"));
+        assert!(!tolerated(
+            "CREATE INDEX i ON t(a) WHERE b = 'x' OR c = 1",
+            "i"
+        ));
         assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b > 'x'", "i"));
     }
 }

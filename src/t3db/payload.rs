@@ -271,6 +271,64 @@ pub struct ThreadOpens {
     pub opened_at: f64,
     pub score: f64,
     pub picks: Vec<ThreadOpenPick>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scored_at: Option<f64>,
+}
+
+/// An issue linked to a thread. Identity is tracker, scope and key; the rest
+/// is display and provenance data that T3 fills in when it has it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadIssue {
+    pub tracker: String,
+    pub scope: String,
+    pub key: String,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub linked_at: Option<IsoDate>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_key: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +444,44 @@ pub struct Thread {
         deserialize_with = "optional_nullable",
         skip_serializing_if = "Option::is_none"
     )]
+    pub last_snooze_wake_at: Option<Null<IsoDate>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title_renamed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issues: Option<Vec<ThreadIssue>>,
+    // T3 writes these as null or with a shape only the server reads (it never
+    // writes them for an import). They are known keys, not validated further.
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_order_at: Option<Null<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rollback_unrestored: Option<Null<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_title_regeneration: Option<Null<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pinned_at: Option<Null<IsoDate>>,
     #[serde(
         default,
@@ -481,6 +577,12 @@ pub struct BackgroundTask {
         skip_serializing_if = "Option::is_none"
     )]
     pub child_thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub run_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "optional",
@@ -806,6 +908,12 @@ pub struct Message {
     pub streaming: bool,
     pub created_at: IsoDate,
     pub updated_at: IsoDate,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub follows_thread_selection: Option<bool>,
     #[serde(
         default,
         deserialize_with = "optional",
