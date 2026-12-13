@@ -209,7 +209,7 @@ fn session_dto(item: &SessionSummary, snap: Option<&Snapshot>) -> Value {
     json!({"key":catalog::key(item),"provider":item.provider,"sessionId":item.session_id,"title":item.title,"cwd":item.cwd.to_string_lossy(),
         "createdAt":item.created_at,"updatedAt":item.updated_at,"messageCount":item.message_count,"model":item.model,"source":item.source.to_string_lossy(),
         "inT3":in_t3,"importable":catalog::selectable(snap,item),"blocked":blocked,"providerOff":catalog::provider_disabled(snap,item.provider),
-        "placement":{"root":p.workspace_root.to_string_lossy(),"worktreePath":p.worktree_path.as_ref().map(|p| p.to_string_lossy()),"branch":p.branch,"worktreeMissing":p.worktree_missing}})
+        "placement":{"root":t3db::home::plain(&p.workspace_root).to_string_lossy(),"worktreePath":p.worktree_path.as_ref().map(|p| t3db::home::plain(p).to_string_lossy().into_owned()),"branch":p.branch,"worktreeMissing":p.worktree_missing}})
 }
 fn validate_reveal<'a>(
     sources: impl Iterator<Item = &'a SessionSummary>,
@@ -651,6 +651,17 @@ mod tests {
         assert_eq!(session_dto(&item, Some(&snap))["importable"], true);
         item.resumable = false;
         assert_eq!(session_dto(&item, Some(&snap))["blocked"], "not_resumable");
+    }
+    #[test]
+    fn placement_paths_are_ordinary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = sample();
+        item.cwd = dir.path().to_path_buf();
+        let row = session_dto(&item, None);
+        let expected = t3db::home::plain(&dir.path().canonicalize().unwrap());
+        assert_eq!(row["placement"]["root"], &*expected.to_string_lossy());
+        #[cfg(windows)]
+        assert!(!row["placement"]["root"].as_str().unwrap().starts_with(r"\\?\"));
     }
     #[cfg(unix)]
     #[test]

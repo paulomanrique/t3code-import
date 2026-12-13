@@ -15,6 +15,7 @@ use super::{
     ImportOptions, ImportReport, ImportRequest, Progress, ProjectRef, Snapshot, T3Home, guard,
     payload, thread_id_for,
 };
+use super::home::plain;
 use crate::model::{Provider, Role};
 use anyhow::{Context, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -400,15 +401,22 @@ pub fn import(
 }
 
 fn add_project(cli: &Path, home: &T3Home, root: &Path) -> anyhow::Result<()> {
-    let mut child = Command::new(cli)
-        .args(["project", "add"])
-        .arg(root)
+    let base = plain(&home.base);
+    let mut cmd = Command::new(cli);
+    cmd.args(["project", "add"])
+        .arg(plain(root))
         .arg("--base-dir")
-        .arg(&home.base)
-        .env("T3CODE_HOME", &home.base)
+        .arg(&base)
+        .env("T3CODE_HOME", &base)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The window has no console, so each launcher call would open one.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
     let started = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
