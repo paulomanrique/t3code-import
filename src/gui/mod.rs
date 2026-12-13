@@ -257,7 +257,7 @@ fn checked(s: &Shared) -> Result<Value, Error> {
 async fn scan(state: State<'_, SharedState>) -> Result<Value, Error> {
     let s = state.inner().clone();
     blocking(move || {
-        let mut sessions = crate::scan_all(&s.roots);
+        let (mut sessions, scan_errors) = crate::scan_all_with_errors(&s.roots);
         for item in &mut sessions {
             normalize_cwd(item);
         }
@@ -268,7 +268,7 @@ async fn scan(state: State<'_, SharedState>) -> Result<Value, Error> {
         let result = json!({"home":dirs::home_dir().map(|p| p.to_string_lossy().into_owned()),"t3":{"found":home.is_some(),"base":home.as_ref().map(|h| h.base.to_string_lossy()),"error":error,
             "projects":snap.map(|s| s.projects.iter().map(|p| p.workspace_root.to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default(),
             "disabledProviders":snap.map(|s| { let mut p = s.disabled_providers.iter().copied().collect::<Vec<_>>(); p.sort(); p }).unwrap_or_default()},
-            "sessions":rows,"pendingRestart":s.restart.lock().unwrap_or_else(|e| e.into_inner()).names()});
+            "sessions":rows,"scanErrors":scan_errors,"pendingRestart":s.restart.lock().unwrap_or_else(|e| e.into_inner()).names()});
         let mut data = s.data.lock().unwrap();
         data.sessions = sessions.into_iter().map(|s| (catalog::key(&s),s)).collect();
         data.home = home; data.snapshot = snapshot;
@@ -339,14 +339,13 @@ async fn import_sessions(
             let snap = t3db::snapshot(&home)?;
             let selected = summaries(&s,&keys)?;
             for item in &selected { catalog::require_selectable(Some(&snap), item)?; }
-            let mut requests = vec![];
             let mut warnings = vec![];
-            for item in selected {
+            for item in &selected {
                 if catalog::provider_disabled(Some(&snap),item.provider) {
                     warnings.push(format!("{} is turned off in T3; enable it to continue this session",item.provider.label()));
                 }
-                requests.push(crate::request_for(&s.roots,&snap,&item)?);
             }
+            let requests = crate::requests_for(&s.roots, &snap, &selected)?;
             let mut report = t3db::import(&home,requests,&t3db::ImportOptions { max_messages, dry_run:false }, &mut |p| { let _ = app.emit("import-progress",describe(p)); })?;
             report.warnings.extend(warnings);
             Ok(report)

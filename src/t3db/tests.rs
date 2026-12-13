@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::{Message, Role, SessionSummary};
 use chrono::{TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
 // Tests never open the user's database for writing and never launch the T3 app.
@@ -24,9 +24,13 @@ fn database_copy() -> anyhow::Result<Option<(tempfile::TempDir, T3Home)>> {
     let home = T3Home::detect(Some(dir.path().into()))?;
     Ok(Some((dir, home)))
 }
-// The fixture uses the exact guarded DDL, with only the read-only project catalog
-// added separately (T3's project projection is outside the guarded thread schema).
+// The fixture uses the exact guarded DDL of one era, with only the read-only project
+// catalog added separately (T3's project projection is outside the guarded thread
+// schema). Triggers come last, once every table they touch exists.
 fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
+    fixture_database_for("0.1.17")
+}
+fn fixture_database_for(era: &str) -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("userdata"))?;
     let home = T3Home {
@@ -35,10 +39,16 @@ fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let db = Connection::open(home.db_path())?;
     let known: toml::Value = toml::from_str(include_str!("../../known_schemas.toml"))?;
     let objects = known["objects"].as_array().unwrap();
-    for kind in ["table", "index"] {
+    // A trigger on the counts table names the runs projection, which T3 owns.
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY);")?;
+    for kind in ["table", "index", "trigger"] {
         for object in objects {
             let sql = object["sql"].as_str().unwrap();
-            if object["type"].as_str() == Some(kind) && !sql.is_empty() {
+            let in_era = object
+                .get("era")
+                .and_then(|e| e.as_str())
+                .is_none_or(|e| e == era);
+            if in_era && object["type"].as_str() == Some(kind) && !sql.is_empty() {
                 db.execute_batch(sql)?;
             }
         }
@@ -88,6 +98,47 @@ fn reproducible_fixture_imports_without_installed_t3() -> anyhow::Result<()> {
     let again = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
     assert!(again.imported.is_empty());
     assert_eq!(again.skipped.len(), 1);
+    Ok(())
+}
+#[test]
+fn current_shape_keeps_search_and_counts_in_step() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database_for("0.1.17")?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    let req = request(&home, Provider::Grok, "fixture-counts")?;
+    let id = thread_id_for("grok", "fixture-counts");
+    import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    let db = guard::readonly(&home)?;
+    // T3's own triggers maintain these; the writer must not need to know about them.
+    let counted: i64 = db.query_row(
+        "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(counted, 2);
+    let indexed: i64 = db.query_row(
+        "SELECT count(*) FROM orchestration_v2_message_search s JOIN orchestration_v2_projection_messages m ON m.rowid=s.rowid WHERE orchestration_v2_message_search MATCH 'Synthetic' AND m.thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(indexed, 2);
+    // A copy with a counts trigger missing or altered must not be written to.
+    drop(db);
+    Connection::open(home.db_path())?
+        .execute_batch("DROP TRIGGER orchestration_v2_turn_item_counts_insert")?;
+    assert!(!check(&home)?.ok());
+    Ok(())
+}
+#[test]
+fn pre_0_1_17_shape_is_still_accepted() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database_for("legacy")?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    let req = request(&home, Provider::Grok, "fixture-legacy")?;
+    let done = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    assert_eq!(done.imported, vec![thread_id_for("grok", "fixture-legacy")]);
     Ok(())
 }
 fn no_database() -> anyhow::Result<()> {
@@ -182,7 +233,7 @@ fn real_copy_guard_accepts_current_contract() -> anyhow::Result<()> {
         vec!["codex", "spare-codex"]
     );
     assert_eq!(state.provider_instances[&Provider::Grok], vec!["grok"]);
-    assert!(state.thread_ids.iter().any(|id| id.starts_with("import:")));
+    // A real installation need not already contain any imported threads.
     Ok(())
 }
 #[test]
@@ -219,11 +270,23 @@ fn imports_match_native_rows_and_reimport_skips() -> anyhow::Result<()> {
     let checked = check(&home)?;
     assert!(checked.ok(), "{}", findings(&checked));
     let db = guard::readonly(&home)?;
+    let has_search: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
+        [],
+        |r| r.get(0),
+    )?;
     for request in &requests {
         let id = thread_id_for(
             &request.provider_instance_id,
             &request.transcript.summary.session_id,
         );
+        if has_search {
+            let indexed: i64 = db.query_row(
+                "SELECT count(*) FROM orchestration_v2_message_search s JOIN orchestration_v2_projection_messages m ON m.rowid=s.rowid WHERE orchestration_v2_message_search MATCH 'Synthetic' AND m.thread_id=?",
+                [&id], |r| r.get(0),
+            )?;
+            assert_eq!(indexed, 2, "imported messages must be searchable");
+        }
         let expected_provider = match request.transcript.summary.provider {
             Provider::Claude => {
                 "provider-thread:provider:claudeAgent:provider-instance:claudeAgent:native-thread:a8a31111-1111-4111-8111-111111111111"
@@ -282,13 +345,15 @@ fn imports_match_native_rows_and_reimport_skips() -> anyhow::Result<()> {
         let value: Value = serde_json::from_str(&runtime)?;
         assert_eq!(value["cwd"], json!(request.placement.workspace_root));
         if request.transcript.summary.provider == Provider::Claude {
-            let native: String = db.query_row("SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id LIKE 'import:claudeAgent:%' AND thread_id!=? AND json_array_length(runtime_payload_json,'$.importedTranscripts')>0 LIMIT 1", [&id], |r| r.get(0))?;
-            assert_eq!(key_order(&runtime)?, key_order(&native)?);
-            let native: Value = serde_json::from_str(&native)?;
-            assert_eq!(
-                object_keys(&value["importedTranscripts"][0]),
-                object_keys(&native["importedTranscripts"][0])
-            );
+            let native: Option<String> = db.query_row("SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id LIKE 'import:claudeAgent:%' AND thread_id!=? AND json_array_length(runtime_payload_json,'$.importedTranscripts')>0 LIMIT 1", [&id], |r| r.get(0)).optional()?;
+            if let Some(native) = native {
+                assert_eq!(key_order(&runtime)?, key_order(&native)?);
+                let native: Value = serde_json::from_str(&native)?;
+                assert_eq!(
+                    object_keys(&value["importedTranscripts"][0]),
+                    object_keys(&native["importedTranscripts"][0])
+                );
+            }
         } else {
             assert_eq!(object_keys(&value), vec!["cwd"]);
         }
@@ -346,32 +411,34 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
     for (kind, raw, metadata) in events {
         let value: Value = serde_json::from_str(&raw)?;
         let item_type = value["type"].as_str();
-        let native: String = db.query_row("SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type=?1 AND event_id LIKE 'agent-session-import:v2:%' AND stream_id!=?2 AND (?3 IS NULL OR json_extract(payload_json,'$.type')=?3) AND (?4 IS NULL OR json_extract(payload_json,'$.role')=?4) ORDER BY sequence DESC LIMIT 1", params![kind,id,item_type,value.get("role").and_then(Value::as_str)], |r| r.get(0))?;
-        assert_eq!(key_order(&raw)?, key_order(&native)?, "{kind}");
-        // Exact bytes after substituting variable identities, timestamps, text and placement.
-        let mut template: Value = serde_json::from_str(&native)?;
-        for key in object_keys(&value) {
-            template[key] = value[key].clone();
+        let native: Option<String> = db.query_row("SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type=?1 AND event_id LIKE 'agent-session-import:v2:%' AND stream_id!=?2 AND (?3 IS NULL OR json_extract(payload_json,'$.type')=?3) AND (?4 IS NULL OR json_extract(payload_json,'$.role')=?4) ORDER BY sequence DESC LIMIT 1", params![kind,id,item_type,value.get("role").and_then(Value::as_str)], |r| r.get(0)).optional()?;
+        // Compare with a native import when the copied database actually has one.
+        if let Some(native) = &native {
+            assert_eq!(key_order(&raw)?, key_order(native)?, "{kind}");
+            let mut template: Value = serde_json::from_str(native)?;
+            for key in object_keys(&value) {
+                template[key] = value[key].clone();
+            }
+            let canonical = match kind.as_str() {
+                "thread.created" => {
+                    serde_json::to_string(&serde_json::from_value::<payload::Thread>(template)?)?
+                }
+                "message.updated" => {
+                    serde_json::to_string(&serde_json::from_value::<payload::Message>(template)?)?
+                }
+                "turn-item.updated" if item_type == Some("user_message") => {
+                    serde_json::to_string(&serde_json::from_value::<payload::UserItem>(template)?)?
+                }
+                "turn-item.updated" => serde_json::to_string(&serde_json::from_value::<
+                    payload::AssistantItem,
+                >(template)?)?,
+                "provider-thread.updated" => serde_json::to_string(&serde_json::from_value::<
+                    payload::ProviderThread,
+                >(template)?)?,
+                _ => panic!("unexpected event"),
+            };
+            assert_eq!(raw, canonical);
         }
-        let canonical = match kind.as_str() {
-            "thread.created" => {
-                serde_json::to_string(&serde_json::from_value::<payload::Thread>(template)?)?
-            }
-            "message.updated" => {
-                serde_json::to_string(&serde_json::from_value::<payload::Message>(template)?)?
-            }
-            "turn-item.updated" if item_type == Some("user_message") => {
-                serde_json::to_string(&serde_json::from_value::<payload::UserItem>(template)?)?
-            }
-            "turn-item.updated" => {
-                serde_json::to_string(&serde_json::from_value::<payload::AssistantItem>(template)?)?
-            }
-            "provider-thread.updated" => serde_json::to_string(&serde_json::from_value::<
-                payload::ProviderThread,
-            >(template)?)?,
-            _ => panic!("unexpected event"),
-        };
-        assert_eq!(raw, canonical);
         let instance: String = db.query_row("SELECT provider_instance_id FROM orchestration_v2_projection_threads WHERE thread_id=?",[id],|r|r.get(0))?;
         let expected = match kind.as_str() {
             "thread.created" => format!(r#"{{"providerInstanceId":"{instance}"}}"#),
@@ -404,9 +471,11 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
             ),
             _ => unreachable!(),
         };
-        let native_value: Value = serde_json::from_str(&native)?;
-        let native_id = native_value["id"].as_str().unwrap();
-        assert_sql_row_shape(db, table, key, &entity, native_id)?;
+        if let Some(native) = native {
+            let native_value: Value = serde_json::from_str(&native)?;
+            let native_id = native_value["id"].as_str().unwrap();
+            assert_sql_row_shape(db, table, key, &entity, native_id)?;
+        }
         let projection: String = db.query_row(
             &format!("SELECT payload_json FROM {table} WHERE {key}=?"),
             [&entity],
@@ -431,6 +500,30 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
     assert_eq!(rows, 0);
     Ok(())
 }
+#[test]
+fn missing_search_trigger_fails_closed() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let Some((_dir, home)) = database_copy()? else {
+        return Ok(());
+    };
+    let db = Connection::open(home.db_path())?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search_insert')", [], |r| r.get(0))?;
+    if !exists {
+        return Ok(());
+    }
+    db.execute_batch("DROP TRIGGER orchestration_v2_message_search_insert")?;
+    let report = check(&home)?;
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.location.contains("message_search")),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
 #[test]
 fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     let _closed = ClosedInventory::new();

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::model::{Message, Provider, Role, SessionSummary, Transcript};
@@ -30,15 +30,22 @@ impl Scanner for OpenCodeScanner {
     fn scan(&self) -> anyhow::Result<Vec<SessionSummary>> {
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
+        let mut has_v2 = false;
         if let Some(db_path) = db_path(&self.root) {
-            if let Ok(found) = scan_db(&db_path) {
-                for session in found {
-                    seen.insert(session.session_id.clone());
-                    sessions.push(session);
-                }
+            let (found, v2) = scan_db(&db_path)
+                .with_context(|| format!("scan OpenCode database {}", db_path.display()))?;
+            has_v2 = v2;
+            for session in found {
+                seen.insert(session.session_id.clone());
+                sessions.push(session);
             }
         }
-        for session in scan_storage(&self.root.join("storage"), &seen) {
+        for mut session in scan_storage(&self.root.join("storage"), &seen) {
+            // V2 keeps old storage after migration; a missing V2 session may have
+            // been deleted and cannot safely be claimed as resumable.
+            if has_v2 {
+                session.resumable = false;
+            }
             sessions.push(session);
         }
         Ok(sessions)
@@ -53,6 +60,26 @@ impl Scanner for OpenCodeScanner {
                 .with_context(|| format!("load opencode session {}", summary.session_id))
         }
     }
+
+    fn load_many(&self, summaries: &[SessionSummary]) -> anyhow::Result<Vec<Transcript>> {
+        let mut databases: HashMap<PathBuf, SnapshotDb> = HashMap::new();
+        let mut transcripts = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let result =
+                if summary.source.file_name().and_then(|n| n.to_str()) == Some("opencode.db") {
+                    if !databases.contains_key(&summary.source) {
+                        databases.insert(summary.source.clone(), snapshot_db(&summary.source)?);
+                    }
+                    load_db_connection(databases[&summary.source].connection(), summary)
+                } else {
+                    load_storage(&summary.source, summary)
+                };
+            transcripts.push(
+                result.with_context(|| format!("load opencode session {}", summary.session_id))?,
+            );
+        }
+        Ok(transcripts)
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -65,6 +92,9 @@ pub(crate) fn child_count(root: &Path, summary: &SessionSummary) -> anyhow::Resu
     let path = db_path(root).context(UNKNOWN)?;
     let db = snapshot_db(&path).context(UNKNOWN)?;
     let conn = db.connection();
+    if is_v2_session(conn, &summary.session_id).context(UNKNOWN)? {
+        anyhow::bail!("OpenCode 2 session deletion is not supported; delete it from OpenCode");
+    }
     anyhow::ensure!(columns(conn, "session").contains("parent_id"), "{UNKNOWN}");
     conn.query_row(
         "SELECT COUNT(*) FROM session WHERE parent_id = ?1",
@@ -124,7 +154,13 @@ fn unique_snapshot_dir() -> anyhow::Result<PathBuf> {
     for _ in 0..1000 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("t3-import-opencode-{}-{n}", std::process::id()));
-        match std::fs::create_dir(&dir) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -138,15 +174,29 @@ fn unique_snapshot_dir() -> anyhow::Result<PathBuf> {
 fn copy_and_open(src: &Path, dir: &Path) -> anyhow::Result<Connection> {
     let file_name = src.file_name().context("opencode database file name")?;
     let dest = dir.join(file_name);
-    std::fs::copy(src, &dest).with_context(|| format!("copy {}", src.display()))?;
     let mut wal_name = file_name.to_os_string();
     wal_name.push("-wal");
     let wal_src = src.with_file_name(&wal_name);
-    if wal_src.is_file() {
+    let before = (file_stamp(src)?, file_stamp(&wal_src)?);
+    anyhow::ensure!(before.0.is_some(), "OpenCode database disappeared");
+    std::fs::copy(src, &dest).with_context(|| format!("copy {}", src.display()))?;
+    if before.1.is_some() {
         std::fs::copy(&wal_src, dir.join(&wal_name))
             .with_context(|| format!("copy {}", wal_src.display()))?;
     }
+    anyhow::ensure!(
+        before == (file_stamp(src)?, file_stamp(&wal_src)?),
+        "OpenCode database changed while taking a snapshot; try again when it is idle"
+    );
     open_readonly(&dest)
+}
+
+fn file_stamp(path: &Path) -> anyhow::Result<Option<(u64, std::time::SystemTime)>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.len(), metadata.modified()?))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Opens the private copy made by the caller. Plain path, no URI: SQLite may
@@ -196,9 +246,110 @@ fn columns(conn: &Connection, table: &str) -> HashSet<String> {
     names
 }
 
-fn scan_db(path: &Path) -> anyhow::Result<Vec<SessionSummary>> {
+fn scan_db(path: &Path) -> anyhow::Result<(Vec<SessionSummary>, bool)> {
     let db = snapshot_db(path)?;
     let conn = db.connection();
+    let has_v2 = !columns(conn, "session_v2").is_empty();
+    let mut sessions = scan_v2_db(conn, path)?;
+    let seen: HashSet<_> = sessions.iter().map(|s| s.session_id.clone()).collect();
+    sessions.extend(
+        scan_legacy_db(conn, path)?
+            .into_iter()
+            .filter(|s| !seen.contains(&s.session_id))
+            .map(|mut s| {
+                if has_v2 {
+                    s.resumable = false;
+                }
+                s
+            }),
+    );
+    Ok((sessions, has_v2))
+}
+
+fn is_v2_session(conn: &Connection, id: &str) -> anyhow::Result<bool> {
+    if columns(conn, "session_v2").is_empty() {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row("SELECT 1 FROM session_v2 WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// OpenCode 2 stores message bodies separately from session metadata. In
+/// particular, the assistant's `content` in session_message is often empty;
+/// its text parts live in session_part ordered by ordinal.
+fn scan_v2_db(conn: &Connection, path: &Path) -> anyhow::Result<Vec<SessionSummary>> {
+    if columns(conn, "session_v2").is_empty() {
+        return Ok(Vec::new());
+    }
+    for (table, required) in [
+        (
+            "session_message",
+            &["id", "session_id", "type", "seq", "time_created", "data"][..],
+        ),
+        (
+            "session_part",
+            &["message_id", "session_id", "ordinal", "type", "data"][..],
+        ),
+    ] {
+        let found = columns(conn, table);
+        anyhow::ensure!(
+            required.iter().all(|name| found.contains(*name)),
+            "unsupported OpenCode 2 {table} schema"
+        );
+    }
+    // Counting text requires parsing every message and part, including potentially
+    // huge tool transcripts. Compute an exact count only when loading a session.
+    let mut stmt = conn
+        .prepare("SELECT id, directory, title, time_created, time_updated, model FROM session_v2")
+        .context("unsupported OpenCode 2 session schema")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (id, directory, title, created, updated, model) = row?;
+        if id.trim().is_empty() {
+            continue;
+        }
+        sessions.push(SessionSummary {
+            provider: Provider::OpenCode,
+            session_id: id.clone(),
+            cwd: PathBuf::from(directory),
+            title: title
+                .as_deref()
+                .and_then(clean_recorded_title)
+                .unwrap_or_else(|| "Untitled".into()),
+            created_at: unix_to_utc(created),
+            updated_at: unix_to_utc(updated),
+            message_count: None,
+            model: model.as_deref().and_then(normalize_v2_model),
+            source: path.to_path_buf(),
+            resumable: true,
+        });
+    }
+    Ok(sessions)
+}
+
+fn normalize_v2_model(raw: &str) -> Option<String> {
+    let model: Value = serde_json::from_str(raw).ok()?;
+    let id = model.get("id")?.as_str()?.trim();
+    let provider = model.get("providerID")?.as_str()?.trim();
+    if id.is_empty() || provider.is_empty() {
+        return None;
+    }
+    Some(format!("{provider}/{id}"))
+}
+
+fn scan_legacy_db(conn: &Connection, path: &Path) -> anyhow::Result<Vec<SessionSummary>> {
     let session_cols = columns(conn, "session");
     if !session_cols.contains("id") || !session_cols.contains("directory") {
         return Ok(Vec::new());
@@ -208,8 +359,13 @@ fn scan_db(path: &Path) -> anyhow::Result<Vec<SessionSummary>> {
     } else {
         "NULL"
     };
+    let exclude_v2 = if columns(conn, "session_v2").contains("id") {
+        " WHERE NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = session.id)"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT id, directory, title, time_created, time_updated, {model_sql} FROM session"
+        "SELECT id, directory, title, time_created, time_updated, {model_sql} FROM session{exclude_v2}"
     );
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query([])?;
@@ -226,6 +382,9 @@ fn scan_db(path: &Path) -> anyhow::Result<Vec<SessionSummary>> {
     }
     drop(rows);
     drop(statement);
+    if raw_rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let counts = message_counts(conn)?;
     let mut sessions = Vec::new();
     for (id, directory, title, created, updated, model) in raw_rows {
@@ -394,7 +553,17 @@ fn normalize_model(raw: &str) -> Option<String> {
 
 fn load_db(path: &Path, summary: &SessionSummary) -> anyhow::Result<Transcript> {
     let db = snapshot_db(path)?;
-    let conn = db.connection();
+    load_db_connection(db.connection(), summary)
+}
+
+fn load_db_connection(conn: &Connection, summary: &SessionSummary) -> anyhow::Result<Transcript> {
+    if is_v2_session(conn, &summary.session_id)? {
+        return load_v2_db(conn, summary);
+    }
+    anyhow::ensure!(
+        !summary.resumable || columns(conn, "session_v2").is_empty(),
+        "OpenCode 2 session no longer exists; scan again"
+    );
     let mut messages_meta = Vec::new();
     {
         let mut statement = conn.prepare(
@@ -478,6 +647,91 @@ fn load_db(path: &Path, summary: &SessionSummary) -> anyhow::Result<Transcript> 
     Ok(Transcript { summary, messages })
 }
 
+fn load_v2_db(conn: &Connection, summary: &SessionSummary) -> anyhow::Result<Transcript> {
+    let mut parts: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT message_id, data FROM session_part WHERE session_id = ?1 AND type = 'text' ORDER BY message_id, ordinal"
+    )?;
+    let rows = stmt.query_map([&summary.session_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, raw) = row?;
+        let value: Value = serde_json::from_str(&raw).context("invalid OpenCode 2 text part")?;
+        anyhow::ensure!(
+            value.get("type").and_then(Value::as_str) == Some("text"),
+            "unsupported OpenCode 2 text part type"
+        );
+        let text = value
+            .get("text")
+            .and_then(Value::as_str)
+            .context("OpenCode 2 text part is missing text")?;
+        if !text.trim().is_empty() {
+            parts.entry(id).or_default().push(text.to_owned());
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, type, time_created, data FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') ORDER BY seq, id"
+    )?;
+    let rows = stmt.query_map([&summary.session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut messages = Vec::new();
+    let mut model = summary.model.clone();
+    for row in rows {
+        let (id, kind, created, raw) = row?;
+        let value: Value = serde_json::from_str(&raw).context("invalid OpenCode 2 message")?;
+        let (role, text) = if kind == "user" {
+            (
+                Role::User,
+                value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .context("OpenCode 2 user message is missing text")?
+                    .to_owned(),
+            )
+        } else {
+            if summary.model.is_none() {
+                if let Some(found) = value
+                    .get("model")
+                    .and_then(|v| normalize_v2_model(&v.to_string()))
+                {
+                    model = Some(found);
+                }
+            }
+            let chunks = parts.remove(&id).unwrap_or_else(|| {
+                value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(text_part).collect())
+                    .unwrap_or_default()
+            });
+            (Role::Assistant, chunks.join("\n"))
+        };
+        if !text.trim().is_empty() {
+            messages.push(Message {
+                role,
+                text,
+                created_at: unix_to_utc(created),
+            });
+        }
+    }
+    let mut summary = summary.clone();
+    if summary.title == "Untitled" {
+        if let Some(message) = messages.iter().find(|m| m.role == Role::User) {
+            summary.title = title_from_text(&message.text);
+        }
+    }
+    summary.model = model;
+    summary.message_count = Some(messages.len());
+    Ok(Transcript { summary, messages })
+}
+
 fn scan_storage(storage: &Path, seen: &HashSet<String>) -> Vec<SessionSummary> {
     let mut sessions = Vec::new();
     let session_root = storage.join("session");
@@ -499,25 +753,29 @@ fn scan_storage(storage: &Path, seen: &HashSet<String>) -> Vec<SessionSummary> {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let Some(session) = scan_storage_session(&path, storage) else {
+            let Some(session) = scan_storage_session(&path, storage, seen) else {
                 continue;
             };
-            if seen.contains(&session.session_id) {
-                continue;
-            }
             sessions.push(session);
         }
     }
     sessions
 }
 
-fn scan_storage_session(path: &Path, storage: &Path) -> Option<SessionSummary> {
+fn scan_storage_session(
+    path: &Path,
+    storage: &Path,
+    seen: &HashSet<String>,
+) -> Option<SessionSummary> {
     let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let id = value
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())?;
+    if seen.contains(id) {
+        return None;
+    }
     let directory = value.get("directory").and_then(Value::as_str).unwrap_or("");
     let created = value
         .pointer("/time/created")
@@ -804,6 +1062,70 @@ mod tests {
     }
 
     #[test]
+    fn v2_uses_inline_and_part_text_and_takes_precedence_over_v1() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("opencode.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(r#"
+            CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, model TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            INSERT INTO session VALUES ('ses_overlap', '/old', 'Old', 1, 1, NULL);
+            INSERT INTO session VALUES ('ses_orphan', '/old', 'Orphan', 1, 1, NULL);
+            CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, model TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+            INSERT INTO session_v2 VALUES ('ses_overlap', '/new', 'New', 10, 20, '{"id":"model","providerID":"provider"}');
+            INSERT INTO session_v2 VALUES ('ses_v2', '/new', NULL, 10, 20, NULL);
+            INSERT INTO session_message VALUES ('m1', 'ses_overlap', 'user', 1, 10, '{"text":"question"}');
+            INSERT INTO session_message VALUES ('m2', 'ses_overlap', 'assistant', 2, 11, '{"content":[{"type":"text","text":"inline"},{"type":"reasoning","text":"hidden"}]}');
+            INSERT INTO session_message VALUES ('m3', 'ses_overlap', 'assistant', 3, 12, '{"content":[]}');
+            INSERT INTO session_part VALUES ('m3', 'ses_overlap', 2, 'text', '{"type":"text","text":"second"}');
+            INSERT INTO session_part VALUES ('m3', 'ses_overlap', 1, 'text', '{"type":"text","text":"first"}');
+            INSERT INTO session_part VALUES ('m3', 'ses_overlap', 0, 'tool', '{"type":"tool","text":"hidden"}');
+            INSERT INTO session_message VALUES ('m4', 'ses_overlap', 'synthetic', 4, 13, '{"text":"hidden"}');
+        "#)?;
+        drop(db);
+        let scanner = OpenCodeScanner::new(dir.path().into());
+        let sessions = scanner.scan()?;
+        assert_eq!(sessions.len(), 3);
+        assert!(!by_id(&sessions, "ses_orphan").resumable);
+        let summary = by_id(&sessions, "ses_overlap");
+        assert_eq!(summary.cwd, PathBuf::from("/new"));
+        assert_eq!(summary.model.as_deref(), Some("provider/model"));
+        assert_eq!(summary.message_count, None);
+        let transcript = scanner.load(&summary)?;
+        assert_eq!(
+            transcript
+                .messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["question", "inline", "first\nsecond"]
+        );
+        assert_eq!(transcript.summary.message_count, Some(3));
+        let batch = scanner.load_many(&[summary.clone(), by_id(&sessions, "ses_v2")])?;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].messages.len(), 3);
+        assert!(batch[1].messages.is_empty());
+        let db = Connection::open(&path)?;
+        db.execute("DELETE FROM session_v2 WHERE id='ses_overlap'", [])?;
+        drop(db);
+        assert!(format!("{:#}", scanner.load(&summary).unwrap_err()).contains("no longer exists"));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_v2_schema_is_not_silently_ignored() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open(dir.path().join("opencode.db"))?;
+        db.execute_batch("CREATE TABLE session_v2 (id TEXT);")?;
+        drop(db);
+        assert!(OpenCodeScanner::new(dir.path().into()).scan().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn missing_home_is_empty() {
         assert!(
             OpenCodeScanner::new(PathBuf::from("/no/such/opencode-home"))
@@ -927,7 +1249,7 @@ mod tests {
         let wal_before = std::fs::read(root.join("opencode.db-wal")).unwrap();
         assert!(!root.join("opencode.db-shm").exists());
 
-        let sessions = scan_db(&source).unwrap();
+        let (sessions, _) = scan_db(&source).unwrap();
         assert!(
             sessions
                 .iter()

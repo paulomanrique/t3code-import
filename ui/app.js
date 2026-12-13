@@ -937,7 +937,10 @@ function applyScan(data) {
   renderBanner();
   $("reader").dataset.key = "";
   const status = $("t3-status");
-  if (data.t3.found) {
+  if (data.scanErrors?.length) {
+    status.textContent = `Couldn't read some sessions: ${data.scanErrors.join("; ")}`;
+    status.classList.add("error");
+  } else if (data.t3.found) {
     status.textContent = `T3 Code at ${tilde(data.t3.base)}, ${plural(data.t3.projects.length, "project", "projects")}`;
     status.classList.remove("error");
   } else {

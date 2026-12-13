@@ -260,6 +260,105 @@ pub enum ThreadFork {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadOpenPick {
+    pub query: String,
+    pub at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadOpens {
+    pub opened_at: f64,
+    pub score: f64,
+    pub picks: Vec<ThreadOpenPick>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scored_at: Option<f64>,
+}
+
+/// An issue linked to a thread. Identity is tracker, scope and key; the rest
+/// is display and provenance data that T3 fills in when it has it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThreadIssue {
+    pub tracker: String,
+    pub scope: String,
+    pub key: String,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub linked_at: Option<IsoDate>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_key: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuestMessage {
+    pub id: String,
+    pub text: String,
+    pub status: String,
+    pub submitted_at: IsoDate,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachments: Option<Vec<Attachment>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GuestShare {
+    pub id: String,
+    pub host: String,
+    pub created_at: IsoDate,
+    pub expires_at: IsoDate,
+    pub guest_name: Null<String>,
+    pub messages: Vec<GuestMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Thread {
     pub created_by: Actor,
     pub creation_source: Creation,
@@ -328,6 +427,56 @@ pub struct Thread {
         skip_serializing_if = "Option::is_none"
     )]
     pub limit_recovery: Option<Null<LimitRecovery>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_share: Option<Null<GuestShare>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opens: Option<Null<ThreadOpens>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_snooze_wake_at: Option<Null<IsoDate>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title_renamed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issues: Option<Vec<ThreadIssue>>,
+    // T3 writes these as null or with a shape only the server reads (it never
+    // writes them for an import). They are known keys, not validated further.
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_order_at: Option<Null<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rollback_unrestored: Option<Null<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_title_regeneration: Option<Null<Value>>,
     #[serde(
         default,
         deserialize_with = "optional_nullable",
@@ -422,6 +571,36 @@ pub struct BackgroundTask {
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub child_thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub run_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_instance_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_task_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub awaited: Option<bool>,
     pub kind: String,
 }
 
@@ -734,7 +913,20 @@ pub struct Message {
         deserialize_with = "optional",
         skip_serializing_if = "Option::is_none"
     )]
+    pub follows_thread_selection: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub delegated_completion: Option<DelegatedCompletion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelSwitch {
+    pub from: Selection,
+    pub to: Selection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +988,12 @@ pub struct UserItem {
     )]
     pub sender_thread_id: Option<String>,
     pub input_intent: InputIntent,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_switch: Option<ModelSwitch>,
     pub text: String,
     #[serde(
         default,

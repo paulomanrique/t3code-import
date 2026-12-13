@@ -99,7 +99,7 @@ pub fn run_cli(
             let home = t3db::T3Home::detect(cli.t3_home)?;
             let snapshot = t3db::snapshot(&home)?;
             let all = scan_all(&roots);
-            let mut requests = Vec::new();
+            let mut selected = Vec::new();
             for spec in &sessions {
                 let (provider, id) = spec
                     .split_once(':')
@@ -115,8 +115,9 @@ pub fn run_cli(
                         provider.label()
                     );
                 }
-                requests.push(request_for(&roots, &snapshot, summary)?);
+                selected.push(summary.clone());
             }
+            let requests = requests_for(&roots, &snapshot, &selected)?;
             let options = t3db::ImportOptions {
                 max_messages,
                 dry_run,
@@ -155,18 +156,28 @@ pub fn run_cli(
 }
 
 pub fn scan_all(roots: &Roots) -> Vec<SessionSummary> {
-    let mut all: Vec<SessionSummary> = scan::scanners(roots)
-        .par_iter()
-        .flat_map(|s| match s.scan() {
-            Ok(found) => found,
-            Err(e) => {
-                eprintln!("{}: {e:#}", s.provider().label());
-                Vec::new()
-            }
-        })
-        .collect();
-    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let (all, errors) = scan_all_with_errors(roots);
+    for error in errors {
+        eprintln!("{error}");
+    }
     all
+}
+
+pub fn scan_all_with_errors(roots: &Roots) -> (Vec<SessionSummary>, Vec<String>) {
+    let results: Vec<_> = scan::scanners(roots)
+        .par_iter()
+        .map(|s| (s.provider(), s.scan()))
+        .collect();
+    let mut all = Vec::new();
+    let mut errors = Vec::new();
+    for (provider, result) in results {
+        match result {
+            Ok(found) => all.extend(found),
+            Err(error) => errors.push(format!("{}: {error:#}", provider.label())),
+        }
+    }
+    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    (all, errors)
 }
 
 pub fn request_for(
@@ -191,6 +202,48 @@ pub fn request_for(
         provider_instance_id: instance,
         placement: t3db::resolve_placement(&summary.cwd),
     })
+}
+
+/// Load each provider's selection together so database-backed scanners can
+/// reuse a snapshot rather than copying the same database per session.
+pub fn requests_for(
+    roots: &Roots,
+    snapshot: &t3db::Snapshot,
+    summaries: &[SessionSummary],
+) -> anyhow::Result<Vec<t3db::ImportRequest>> {
+    let mut requests: Vec<Option<t3db::ImportRequest>> = vec![None; summaries.len()];
+    for provider in Provider::ALL {
+        let selected: Vec<_> = summaries
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.provider == provider)
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let instance = snapshot
+            .provider_instances
+            .get(&provider)
+            .and_then(|v| v.first())
+            .with_context(|| format!("no enabled {} provider in T3 settings", provider.label()))?;
+        let inputs: Vec<_> = selected.iter().map(|(_, s)| (*s).clone()).collect();
+        let transcripts = scan::scanner_for(roots, provider).load_many(&inputs)?;
+        anyhow::ensure!(
+            transcripts.len() == selected.len(),
+            "scanner returned an incomplete batch"
+        );
+        for ((index, summary), transcript) in selected.into_iter().zip(transcripts) {
+            requests[index] = Some(t3db::ImportRequest {
+                transcript,
+                provider_instance_id: instance.clone(),
+                placement: t3db::resolve_placement(&summary.cwd),
+            });
+        }
+    }
+    requests
+        .into_iter()
+        .map(|r| r.context("missing scanned session"))
+        .collect()
 }
 
 fn parse_provider(s: &str) -> anyhow::Result<Provider> {
