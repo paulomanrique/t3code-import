@@ -352,7 +352,7 @@ pub(super) fn running_pids(home: &T3Home, processes: &System) -> anyhow::Result<
             found.entry(pid).or_insert_with(|| {
                 format!(
                     "PID {pid}: T3 server/app/service for {}",
-                    home.base.display()
+                    super::home::plain(&home.base).display()
                 )
             });
         }

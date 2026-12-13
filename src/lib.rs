@@ -131,7 +131,12 @@ pub fn run_cli(
             } else {
                 t3db::control::Restart::default()
             };
-            let result = t3db::import(&home, requests, &options, &mut |p| eprintln!("{p:?}"));
+            let result = t3db::import(&home, requests, &options, &mut |p| match &p {
+                t3db::Progress::CreatingProject(root) => {
+                    eprintln!("CreatingProject({:?})", t3db::home::plain(root))
+                }
+                other => eprintln!("{other:?}"),
+            });
             for line in restart.run() {
                 match line {
                     Ok(done) => eprintln!("{done}"),
@@ -141,10 +146,10 @@ pub fn run_cli(
             if let Err(error) = &result {
                 if let Some(failure) = error.downcast_ref::<t3db::writer::ImportFailure>() {
                     for path in &failure.projects_created {
-                        eprintln!("project created: {}", path.display());
+                        eprintln!("project created: {}", t3db::home::plain(path).display());
                     }
                     if let Some(path) = &failure.backup {
-                        eprintln!("backup: {}", path.display());
+                        eprintln!("backup: {}", t3db::home::plain(path).display());
                     }
                 }
             }
@@ -236,7 +241,7 @@ pub fn print_guard(home: &t3db::T3Home, report: &t3db::GuardReport) {
 
 fn print_report(report: &t3db::ImportReport) {
     for p in &report.projects_created {
-        println!("project created: {}", p.display());
+        println!("project created: {}", t3db::home::plain(p).display());
     }
     for id in &report.imported {
         println!("imported: {id}");
@@ -248,6 +253,6 @@ fn print_report(report: &t3db::ImportReport) {
         println!("warning: {w}");
     }
     if let Some(b) = &report.backup {
-        println!("backup: {}", b.display());
+        println!("backup: {}", t3db::home::plain(b).display());
     }
 }

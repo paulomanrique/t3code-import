@@ -270,7 +270,7 @@ pub fn import(
         if request.placement.worktree_missing {
             report.warnings.push(format!(
                 "{id}: original working directory is missing; resume uses {}",
-                request.placement.workspace_root.display()
+                plain(&request.placement.workspace_root).display()
             ));
         }
         planned.push(request);
@@ -290,7 +290,7 @@ pub fn import(
         for root in needed {
             report
                 .warnings
-                .push(format!("Would create project: {}", root.display()));
+                .push(format!("Would create project: {}", plain(&root).display()));
         }
         report.warnings.push(
             "Dry run: imported entries are planned; no files or database rows were written".into(),
