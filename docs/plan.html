@@ -107,7 +107,7 @@
 
   <h2>Approach</h2>
   <p>Rust, binário único por plataforma (macOS arm64/x64, Linux x64/arm64 musl, Windows x64), <code>rusqlite</code> com SQLite embutido, TUI em <code>ratatui</code>. O app tem três camadas: <strong>scanners</strong> (um por CLI, saída normalizada), <strong>picker</strong> (TUI) e <strong>writer</strong> (guarda de schema + transação SQLite que replica exatamente o que o importador nativo faria, sem limites).</p>
-  <p>A regra de ouro do writer: <em>só escrevemos formatos que validamos</em>. Antes de qualquer escrita, calculamos um fingerprint do banco e comparamos com fingerprints conhecidos; diferença = trava com mensagem e link pré-preenchido de issue. Rejeitado: escrever só eventos e esperar rebuild (não existe no boot); RPC nativa (limites fixos); patch upstream (decisão do Paulo).</p>
+  <p>A regra de ouro do writer: <em>só escrevemos formatos que validamos</em>. Antes de qualquer escrita, conferimos só o que vamos gravar: as colunas que os INSERTs usam, colunas obrigatórias novas que não preenchemos, a versão do schema da projeção e o formato dos campos de payload que escrevemos; diferença = trava com mensagem e link pré-preenchido de issue. Rejeitado: escrever só eventos e esperar rebuild (não existe no boot); RPC nativa (limites fixos); patch upstream (decisão do Paulo).</p>
 
   <h2>Steps</h2>
 

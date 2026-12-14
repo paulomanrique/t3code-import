@@ -528,6 +528,9 @@ struct WrittenRow {
     id: String,
     values: Vec<rusqlite::types::Value>,
     thread: Option<String>,
+    /// The row existed before the import (a runtime row we merged into): its
+    /// JSON is T3's, so it is checked leniently.
+    t3_owned: bool,
 }
 impl WrittenRow {
     fn capture(
@@ -552,6 +555,7 @@ impl WrittenRow {
             id: id.into(),
             values,
             thread: thread.map(str::to_owned),
+            t3_owned: false,
         })
     }
     fn read(
@@ -612,8 +616,13 @@ impl WrittenRow {
         }
         if self.table == "provider_session_runtime" {
             let (driver,cursor): (String,Option<String>) = db.query_row("SELECT provider_name,resume_cursor_json FROM provider_session_runtime WHERE thread_id=?", [&self.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            // The upsert keeps an existing row's cursor, which is then T3's.
             if let Some(cursor) = cursor {
-                guard::validate_written(&driver, &cursor)?;
+                if self.t3_owned {
+                    guard::validate(&driver, &cursor)?;
+                } else {
+                    guard::validate_written(&driver, &cursor)?;
+                }
             }
         }
         if let Some(raw) = raw {
@@ -652,7 +661,7 @@ impl WrittenRow {
             };
             // The runtime row is T3-owned after a merge: lenient there, strict
             // (lossless) for rows that are entirely ours.
-            if self.table == "provider_session_runtime" {
+            if self.t3_owned {
                 guard::validate(kind, &raw)?;
             } else {
                 guard::validate_written(kind, &raw)?;
@@ -882,6 +891,7 @@ fn write_thread(
     // is T3-owned: merge into its JSON preserving every key, with no typed
     // round trip of T3's fields.
     let our_runtime = encoded::<payload::Runtime>(runtime.clone())?;
+    let t3_owned = existing.is_some();
     let runtime = if let Some(Some(raw)) = existing {
         let merged = merge_runtime(serde_json::from_str(&raw)?, runtime)?;
         let merged = serde_json::to_string(&merged)?;
@@ -893,12 +903,9 @@ fn write_thread(
     };
     // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json,provider_instance_id) VALUES (?1,?2,?2,'full-access','stopped',?3,?4,?5,?6) ON CONFLICT(thread_id) DO UPDATE SET runtime_payload_json=excluded.runtime_payload_json", params![id,s.provider.driver(),updated,cursor,runtime,r.provider_instance_id])?;
-    rows.push(WrittenRow::capture(
-        db,
-        "provider_session_runtime",
-        "thread_id",
-        &id,
-    )?);
+    let mut written = WrittenRow::capture(db, "provider_session_runtime", "thread_id", &id)?;
+    written.t3_owned = t3_owned;
+    rows.push(written);
     // Runtime inserts also change last_insert_rowid: derive the actual final event sequence.
     let sequence: i64 = db.query_row("SELECT max(sequence) FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread'", [], |r| r.get(0))?;
     // Columns listed in guard::WRITE_COLUMNS.

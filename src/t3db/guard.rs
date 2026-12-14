@@ -415,6 +415,17 @@ fn table_kind_actual(db: &Connection, table: &str) -> anyhow::Result<Option<Stri
     })
 }
 
+/// In a WITHOUT ROWID table an INTEGER PRIMARY KEY is not a rowid alias:
+/// SQLite doesn't assign it.
+fn without_rowid(db: &Connection, table: &str) -> anyhow::Result<bool> {
+    let sql: Option<String> = db
+        .query_row("SELECT sql FROM sqlite_master WHERE name=?1", [table], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let sql = sql.unwrap_or_default().to_ascii_uppercase();
+    Ok(sql.split_whitespace().collect::<Vec<_>>().join(" ").contains("WITHOUT ROWID"))
+}
+
 pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result<GuardReport> {
     let mut report = GuardReport {
         t3_running: running(home)?,
@@ -494,9 +505,11 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
                 });
             }
         }
+        let has_rowid = !without_rowid(db, table)?;
         for row in &rows {
             let (_, name, ty, notnull, dflt, pk, hidden) = row;
-            let rowid_alias = pk_columns.len() == 1
+            let rowid_alias = has_rowid
+                && pk_columns.len() == 1
                 && *pk > 0
                 && declared_type(ty).trim().eq_ignore_ascii_case("INTEGER");
             if *notnull == 1
@@ -515,7 +528,8 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         if *table == "orchestration_events" {
             let sequence = rows.iter().find(|r| r.1 == "sequence");
             let ok = sequence.is_some_and(|r| {
-                pk_columns.len() == 1
+                has_rowid
+                    && pk_columns.len() == 1
                     && r.5 > 0
                     && declared_type(&r.2).trim().eq_ignore_ascii_case("INTEGER")
             });

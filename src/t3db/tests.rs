@@ -373,9 +373,9 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
         let item_type = value["type"].as_str();
         let native: String = db.query_row("SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type=?1 AND event_id LIKE 'agent-session-import:v2:%' AND stream_id!=?2 AND (?3 IS NULL OR json_extract(payload_json,'$.type')=?3) AND (?4 IS NULL OR json_extract(payload_json,'$.role')=?4) ORDER BY sequence DESC LIMIT 1", params![kind,id,item_type,value.get("role").and_then(Value::as_str)], |r| r.get(0))?;
         assert_relative_key_order(&key_order(&raw)?, &key_order(&native)?);
-        // Exact bytes after substituting variable identities, timestamps, text and placement.
-        // Restrict the native template to the keys present in ours first, so
-        // native-only optional keys (e.g. `opens`) don't break the comparison.
+        // Our payload, decoded and re-encoded through the model, must reproduce its own
+        // bytes (canonical key order and encoding). Native parity is the key-order check
+        // above; native-only optional keys (e.g. `opens`) are left out of the template.
         let mut template: Value = serde_json::from_str(&native)?;
         template
             .as_object_mut()
@@ -1519,6 +1519,42 @@ fn event_sequence_not_primary_key_fails() -> anyhow::Result<()> {
 }
 
 #[test]
+fn event_sequence_in_without_rowid_table_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    db.execute_batch(
+        "PRAGMA legacy_alter_table=ON; \
+         CREATE TABLE orchestration_events_replacement( \
+           sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, aggregate_kind TEXT NOT NULL, \
+           stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL, event_type TEXT NOT NULL, \
+           occurred_at TEXT NOT NULL, command_id TEXT, causation_event_id TEXT, \
+           correlation_id TEXT, actor_kind TEXT NOT NULL, payload_json TEXT NOT NULL, \
+           metadata_json TEXT NOT NULL, application_event_version INTEGER NOT NULL DEFAULT 1) \
+           WITHOUT ROWID; \
+         INSERT INTO orchestration_events_replacement \
+           SELECT sequence,event_id,aggregate_kind,stream_id,stream_version,event_type, \
+             occurred_at,command_id,causation_event_id,correlation_id,actor_kind, \
+             payload_json,metadata_json,application_event_version FROM orchestration_events; \
+         DROP TABLE orchestration_events; \
+         ALTER TABLE orchestration_events_replacement RENAME TO orchestration_events; \
+         PRAGMA legacy_alter_table=OFF;",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    // Without a rowid, SQLite doesn't assign `sequence`.
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.location == "orchestration_events.sequence"),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
 fn encoded_rejects_misspelled_key() {
     let err = writer::encoded::<payload::Metadata>(json!({"providerInstaceId":"secret-value"}))
         .unwrap_err();
@@ -1542,8 +1578,12 @@ fn runtime_merge_preserves_t3_unknown_keys() -> anyhow::Result<()> {
     });
     let db = Connection::open(home.db_path())?;
     db.execute(
-        "INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,runtime_payload_json,provider_instance_id) VALUES (?1,'codex','codex','full-access','stopped','2026-10-01T12:00:00.000Z',?2,'codex')",
-        params![id, serde_json::to_string(&existing)?],
+        "INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json,provider_instance_id) VALUES (?1,'codex','codex','full-access','stopped','2026-10-01T12:00:00.000Z',?2,?3,'codex')",
+        params![
+            id,
+            r#"{"threadId":"t3-cursor","futureCursorKey":1}"#,
+            serde_json::to_string(&existing)?
+        ],
     )?;
     drop(db);
     let report = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
@@ -1555,6 +1595,13 @@ fn runtime_merge_preserves_t3_unknown_keys() -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     let runtime: Value = serde_json::from_str(&raw)?;
+    // The upsert keeps T3's own cursor; a key our model lacks must not fail verification.
+    let cursor: String = db.query_row(
+        "SELECT resume_cursor_json FROM provider_session_runtime WHERE thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor, r#"{"threadId":"t3-cursor","futureCursorKey":1}"#);
     assert_eq!(runtime["futureTopKey"], "keep-me-top");
     let entries = runtime["importedTranscripts"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
