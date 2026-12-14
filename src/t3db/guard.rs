@@ -126,6 +126,142 @@ pub(super) const WRITE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
 ];
+/// Top-level JSON keys the writer emits per sampled payload kind, derived from
+/// the `json!` payloads in writer.rs. A key emitted only sometimes (some
+/// providers, some rows) is still listed. Native sampling projects each row
+/// onto its kind's list before validating, so a type change in a field the
+/// importer never writes cannot block imports.
+pub(super) const WRITTEN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "thread",
+        &[
+            "createdBy",
+            "creationSource",
+            "id",
+            "projectId",
+            "title",
+            "providerInstanceId",
+            "modelSelection",
+            "runtimeMode",
+            "interactionMode",
+            "branch",
+            "worktreePath",
+            "linkedPullRequest",
+            "branchPullRequest",
+            "activeProviderThreadId",
+            "historyOrigin",
+            "lineage",
+            "forkedFrom",
+            "createdAt",
+            "updatedAt",
+            "archivedAt",
+            "settledOverride",
+            "settledAt",
+            "unsettledAt",
+            "snoozedUntil",
+            "snoozedAt",
+            "pinnedAt",
+            "pinOrderKey",
+            "activeOrderKey",
+            "lastVisitedAt",
+            "deletedAt",
+        ],
+    ),
+    (
+        "message",
+        &[
+            "createdBy",
+            "creationSource",
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "role",
+            "text",
+            "attachments",
+            "streaming",
+            "createdAt",
+            "updatedAt",
+        ],
+    ),
+    (
+        "user_message",
+        &[
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "providerThreadId",
+            "providerTurnId",
+            "nativeItemRef",
+            "parentItemId",
+            "ordinal",
+            "status",
+            "title",
+            "startedAt",
+            "completedAt",
+            "updatedAt",
+            "type",
+            "messageId",
+            "text",
+            "createdBy",
+            "creationSource",
+            "inputIntent",
+            "attachments",
+        ],
+    ),
+    (
+        "assistant_message",
+        &[
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "providerThreadId",
+            "providerTurnId",
+            "nativeItemRef",
+            "parentItemId",
+            "ordinal",
+            "status",
+            "title",
+            "startedAt",
+            "completedAt",
+            "updatedAt",
+            "type",
+            "messageId",
+            "text",
+            "streaming",
+        ],
+    ),
+    (
+        "provider-thread",
+        &[
+            "id",
+            "driver",
+            "providerInstanceId",
+            "providerSessionId",
+            "appThreadId",
+            "ownerNodeId",
+            "nativeThreadRef",
+            "nativeConversationHeadRef",
+            "status",
+            "firstRunOrdinal",
+            "lastRunOrdinal",
+            "handoffIds",
+            "forkedFrom",
+            "pendingBackgroundTasks",
+            "createdAt",
+            "updatedAt",
+            "contextUsage",
+            "nativeMetadata",
+            "goal",
+        ],
+    ),
+    ("metadata", &["driver", "providerInstanceId"]),
+    ("runtime", &["cwd", "importedTranscripts"]),
+    ("claudeAgent", &["threadId", "resume"]),
+    ("codex", &["threadId"]),
+];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("open T3 database read-only")
@@ -894,7 +1030,9 @@ fn sample_payloads(db: &Connection, report: &mut GuardReport) -> anyhow::Result<
         "SELECT runtime_payload_json FROM provider_session_runtime WHERE runtime_payload_json IS NOT NULL ORDER BY last_seen_at DESC LIMIT 200",
         "runtime",
     )?;
-    for driver in ["claudeAgent", "codex", "opencode"] {
+    // No "opencode" cursor: the writer never writes one (OpenCode gets no
+    // legacy cursor), so native OpenCode cursors are not sampled.
+    for driver in ["claudeAgent", "codex"] {
         sample(
             db,
             report,
@@ -935,7 +1073,22 @@ fn sample(
             .push(format!("No payload samples at {location}; structure only"));
     }
     for (i, row) in rows.iter().enumerate() {
-        if let Err(e) = validate(kind, row) {
+        // Project onto the keys the writer emits for this kind (nested values
+        // of kept keys stay whole), then run the lenient validate on that.
+        // A row that isn't a JSON object, or doesn't parse, falls through to
+        // validate as-is and fails exactly as before.
+        let projected = WRITTEN_KEYS
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .and_then(|(_, keys)| {
+                let mut value: serde_json::Value = serde_json::from_str(row).ok()?;
+                let serde_json::Value::Object(map) = &mut value else {
+                    return None;
+                };
+                map.retain(|key, _| keys.contains(&key.as_str()));
+                Some(serde_json::to_string(&value).ok()?)
+            });
+        if let Err(e) = validate(kind, projected.as_deref().unwrap_or(row)) {
             report.findings.push(GuardFinding {
                 location: format!("{location}.sample[{i}]"),
                 expected: format!("strict {kind} encoded contract"),

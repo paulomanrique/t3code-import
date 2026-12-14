@@ -497,16 +497,18 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     )?;
     let report = check(&home)?;
     assert!(report.ok(), "{}", findings(&report));
-    // A type change on a field we write still fails closed. Set a modelled
-    // numeric field (`opens.openedAt`, a u64) to the private string: the
-    // finding must describe the mismatch without ever echoing the value.
+    // A type change on a field we write still fails closed. Set a written
+    // field (`createdAt`, an ISO date — `IsoDate` rejects non-dates) to the
+    // private string: the finding must describe the mismatch without ever
+    // echoing the value. (`opens` would also work as a type check, but the
+    // importer never writes it, so sampling no longer looks at it.)
     let (thread_id, raw): (String, String) = db.query_row(
         "SELECT thread_id,payload_json FROM orchestration_v2_projection_threads LIMIT 1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut payload: Value = serde_json::from_str(&raw)?;
-    payload["opens"] = json!({"openedAt":"PRIVATE-THREAD-CONTENT","score":1,"picks":[]});
+    payload["createdAt"] = json!("PRIVATE-THREAD-CONTENT");
     db.execute(
         "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=? WHERE thread_id=?",
         params![serde_json::to_string(&payload)?, thread_id],
@@ -531,6 +533,183 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     let url = report.issue_url.unwrap();
     assert!(url.contains("issues/new"));
     assert!(!url.contains("PRIVATE-THREAD-CONTENT"));
+    Ok(())
+}
+
+#[test]
+fn unwritten_native_field_drift_is_ignored_but_written_field_drift_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    // `opens` is never written by the importer, so a native row carrying it
+    // with the wrong type must not block the check: sampling projects it away.
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=json_set(payload_json,'$.opens',5) WHERE thread_id=(SELECT thread_id FROM orchestration_v2_projection_threads LIMIT 1)",
+        [],
+    )?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    // A written field with the wrong type still fails: `createdAt` is an ISO
+    // date string, not a number.
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=json_set(payload_json,'$.createdAt',5) WHERE thread_id=(SELECT thread_id FROM orchestration_v2_projection_threads LIMIT 1)",
+        [],
+    )?;
+    let report = check(&home)?;
+    assert!(!report.ok(), "{}", findings(&report));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.location.contains("orchestration_v2_projection_threads.thread")),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn written_keys_match_what_the_fixture_imports_write() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    // fixture_database already imports a Codex seed thread; add a Claude one
+    // (and another Codex) so both cursor kinds and both providers' payloads
+    // are exercised.
+    let (_dir, home) = fixture_database()?;
+    let claude = request(&home, Provider::Claude, "b8b32222-2222-4222-8222-222222222222")?;
+    let codex = request(&home, Provider::Codex, "written-keys-codex")?;
+    import(&home, vec![claude, codex], &ImportOptions::default(), &mut |_| {})?;
+    let db = guard::readonly(&home)?;
+    let mut observed: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut collect = |kind: &'static str, raws: Vec<String>| -> anyhow::Result<()> {
+        for raw in &raws {
+            let value: Value = serde_json::from_str(raw)?;
+            if let Some(map) = value.as_object() {
+                observed
+                    .entry(kind)
+                    .or_default()
+                    .extend(map.keys().cloned());
+            }
+        }
+        Ok(())
+    };
+    let rows_of = |query: &str| -> anyhow::Result<Vec<String>> {
+        Ok(db
+            .prepare(query)?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    // Projection tables.
+    collect(
+        "thread",
+        rows_of("SELECT payload_json FROM orchestration_v2_projection_threads")?,
+    )?;
+    collect(
+        "message",
+        rows_of("SELECT payload_json FROM orchestration_v2_projection_messages")?,
+    )?;
+    collect(
+        "user_message",
+        rows_of(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE type='user_message'",
+        )?,
+    )?;
+    collect(
+        "assistant_message",
+        rows_of(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE type='assistant_message'",
+        )?,
+    )?;
+    collect(
+        "provider-thread",
+        rows_of("SELECT payload_json FROM orchestration_v2_projection_provider_threads")?,
+    )?;
+    // Event payloads and metadata.
+    collect(
+        "thread",
+        rows_of(
+            "SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type='thread.created'",
+        )?,
+    )?;
+    collect(
+        "message",
+        rows_of(
+            "SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type='message.updated'",
+        )?,
+    )?;
+    collect(
+        "provider-thread",
+        rows_of(
+            "SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type='provider-thread.updated'",
+        )?,
+    )?;
+    for kind in ["user_message", "assistant_message"] {
+        collect(
+            kind,
+            rows_of(&format!(
+                "SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type='turn-item.updated' AND json_extract(payload_json,'$.type')='{kind}'"
+            ))?,
+        )?;
+    }
+    collect(
+        "metadata",
+        rows_of(
+            "SELECT metadata_json FROM orchestration_events WHERE application_event_version=2",
+        )?,
+    )?;
+    // Runtime payload and resume cursors.
+    collect(
+        "runtime",
+        rows_of(
+            "SELECT runtime_payload_json FROM provider_session_runtime WHERE runtime_payload_json IS NOT NULL",
+        )?,
+    )?;
+    for driver in ["claudeAgent", "codex"] {
+        collect(
+            match driver {
+                "claudeAgent" => "claudeAgent",
+                _ => "codex",
+            },
+            rows_of(&format!(
+                "SELECT resume_cursor_json FROM provider_session_runtime WHERE provider_name='{driver}' AND resume_cursor_json IS NOT NULL"
+            ))?,
+        )?;
+    }
+    // Keys in WRITTEN_KEYS emitted only for other providers (Grok/OpenCode),
+    // which this fixture never imports, so they cannot be observed here.
+    // Currently none: every provider emits the same thread/message/
+    // provider-thread keys, and `importedTranscripts` is emitted for both
+    // Claude and Codex. Keep the list explicit so a future provider-only key
+    // lands here instead of silently widening what sampling checks.
+    let allowance: &[(&str, &[&str])] = &[
+        ("thread", &[]),
+        ("message", &[]),
+        ("user_message", &[]),
+        ("assistant_message", &[]),
+        ("provider-thread", &[]),
+        ("metadata", &[]),
+        ("runtime", &[]),
+        ("claudeAgent", &[]),
+        ("codex", &[]),
+    ];
+    for (kind, keys) in guard::WRITTEN_KEYS {
+        let written: std::collections::BTreeSet<String> =
+            keys.iter().map(|k| (*k).to_owned()).collect();
+        let mut expected = observed.get(kind).cloned().unwrap_or_default();
+        let allowed: &[&str] = allowance
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, v)| *v)
+            .unwrap_or(&[]);
+        expected.extend(allowed.iter().map(|k| (*k).to_owned()));
+        assert_eq!(
+            expected, written,
+            "{kind}: fixture import wrote different top-level keys than WRITTEN_KEYS \
+             (observed {:?}, allowance {:?})",
+            observed.get(kind),
+            allowed
+        );
+    }
     Ok(())
 }
 #[test]
