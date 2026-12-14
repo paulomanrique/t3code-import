@@ -1,24 +1,126 @@
 use super::{T3Home, payload};
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use sysinfo::{Pid, System};
 
 const GITHUB_REPO: &str = "paulomanrique/t3code-import";
-pub(super) const TABLES: [&str; 9] = [
-    "orchestration_events",
-    "orchestration_v2_projection_threads",
-    "orchestration_v2_projection_messages",
-    "orchestration_v2_projection_turn_items",
-    "orchestration_v2_projection_provider_threads",
-    "orchestration_v2_turn_item_positions",
-    "provider_session_runtime",
-    "orchestration_v2_projection_metadata",
-    // Written to by T3's triggers on projection_messages during an import. Its
-    // FTS5 shadow tables are internal to the module and stay unguarded.
-    "orchestration_v2_message_search",
+/// The only columns the importer's INSERTs write, per table. Everything else in
+/// the database — other columns, indexes, triggers, other tables — is ignored:
+/// a schema change matters only if it touches what those INSERTs write.
+pub(super) const WRITE_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "orchestration_events",
+        &[
+            "event_id",
+            "aggregate_kind",
+            "stream_id",
+            "stream_version",
+            "event_type",
+            "occurred_at",
+            "command_id",
+            "causation_event_id",
+            "correlation_id",
+            "actor_kind",
+            "payload_json",
+            "metadata_json",
+            "application_event_version",
+        ],
+    ),
+    (
+        "orchestration_v2_projection_threads",
+        &[
+            "thread_id",
+            "project_id",
+            "title",
+            "default_provider",
+            "runtime_mode",
+            "interaction_mode",
+            "active_provider_thread_id",
+            "created_at",
+            "updated_at",
+            "archived_at",
+            "deleted_at",
+            "payload_json",
+            "provider_instance_id",
+        ],
+    ),
+    (
+        "orchestration_v2_projection_messages",
+        &[
+            "message_id",
+            "thread_id",
+            "run_id",
+            "node_id",
+            "role",
+            "streaming",
+            "created_at",
+            "updated_at",
+            "payload_json",
+        ],
+    ),
+    (
+        "orchestration_v2_projection_turn_items",
+        &[
+            "turn_item_id",
+            "thread_id",
+            "run_id",
+            "node_id",
+            "provider_thread_id",
+            "provider_turn_id",
+            "parent_item_id",
+            "ordinal",
+            "type",
+            "status",
+            "updated_at",
+            "payload_json",
+        ],
+    ),
+    (
+        "orchestration_v2_turn_item_positions",
+        &["thread_id", "turn_item_id", "ordinal"],
+    ),
+    (
+        "orchestration_v2_projection_provider_threads",
+        &[
+            "provider_thread_id",
+            "thread_id",
+            "owner_node_id",
+            "provider",
+            "provider_session_id",
+            "status",
+            "first_run_ordinal",
+            "last_run_ordinal",
+            "updated_at",
+            "payload_json",
+            "driver",
+            "provider_instance_id",
+        ],
+    ),
+    (
+        "provider_session_runtime",
+        &[
+            "thread_id",
+            "provider_name",
+            "adapter_key",
+            "runtime_mode",
+            "status",
+            "last_seen_at",
+            "resume_cursor_json",
+            "runtime_payload_json",
+            "provider_instance_id",
+        ],
+    ),
+    (
+        "orchestration_v2_projection_metadata",
+        &[
+            "projection_name",
+            "schema_version",
+            "last_sequence",
+            "updated_at",
+        ],
+    ),
 ];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -54,134 +156,6 @@ impl GuardReport {
 pub fn check(home: &T3Home) -> anyhow::Result<GuardReport> {
     let db = readonly(home)?;
     check_connection(home, &db)
-}
-
-#[derive(Deserialize)]
-struct Known {
-    objects: Vec<SchemaObject>,
-}
-#[derive(Deserialize)]
-struct SchemaObject {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    tbl_name: String,
-    sql: String,
-}
-
-/// Ignore SQL layout and keyword case, preserving quoted identifiers and literals.
-fn normalized(sql: &str) -> String {
-    let mut result = String::new();
-    let mut quote = None;
-    let mut word_gap = false;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            result.push(c);
-            if c == q {
-                quote = None;
-            }
-        } else if matches!(c, '\'' | '"' | '`' | '[') {
-            if word_gap && result.chars().last().is_some_and(|c| c.is_alphanumeric()) {
-                result.push(' ');
-            }
-            word_gap = false;
-            quote = Some(if c == '[' { ']' } else { c });
-            result.push(c);
-        } else if c.is_whitespace() {
-            word_gap = true;
-        } else {
-            if word_gap
-                && c.is_alphanumeric()
-                && result
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            {
-                result.push(' ');
-            }
-            result.push(c.to_ascii_lowercase());
-            word_gap = false;
-        }
-    }
-    result
-}
-
-/// True for a non-unique index whose keys are plain columns and whose filter, if
-/// any, is `column = literal` joined by AND. Building such an index entry can't
-/// fail, so it can't reject a row. Anything with an expression (in the keys or
-/// the filter) could raise an error on insert, so it isn't accepted blindly.
-fn harmless_index(db: &Connection, name: &str, normalized_sql: &str) -> bool {
-    let columns_only = db
-        .prepare(&format!("PRAGMA index_xinfo(\"{}\")", name.replace('"', "\"\"")))
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(5)?)))?
-                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()
-        })
-        // cid -2 is an expression; key = 1 marks the indexed terms (rowid is cid -1, key 0).
-        .is_ok_and(|cols| !cols.is_empty() && cols.iter().all(|&(cid, key)| key == 0 || cid >= 0));
-    columns_only && simple_filter(normalized_sql)
-}
-
-/// The text after the column list is empty or `where a='x' and b=2 …`.
-fn simple_filter(sql: &str) -> bool {
-    let Some(open) = sql.find(" on ").and_then(|on| sql[on..].find('(').map(|i| on + i)) else {
-        return false;
-    };
-    let Some(close) = sql[open..].find(')').map(|i| open + i) else {
-        return false;
-    };
-    let rest = sql[close + 1..].trim();
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(mut rest) = rest.strip_prefix("where") else {
-        return false;
-    };
-    loop {
-        rest = rest.trim_start();
-        let ident = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
-        if ident == 0 {
-            return false;
-        }
-        rest = rest[ident..].trim_start();
-        let Some(r) = rest.strip_prefix('=') else {
-            return false;
-        };
-        rest = r.trim_start();
-        if let Some(r) = rest.strip_prefix('\'') {
-            // A string literal; '' is an escaped quote.
-            let mut chars = r.char_indices().peekable();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                if c == '\'' {
-                    if chars.peek().is_some_and(|&(_, n)| n == '\'') {
-                        chars.next();
-                    } else {
-                        end = Some(i);
-                        break;
-                    }
-                }
-            }
-            let Some(end) = end else {
-                return false;
-            };
-            rest = &r[end + 1..];
-        } else {
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 {
-                return false;
-            }
-            rest = &rest[digits..];
-        }
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return true;
-        }
-        match rest.strip_prefix("and") {
-            Some(r) => rest = r,
-            None => return false,
-        }
-    }
 }
 
 pub(super) fn running(home: &T3Home) -> anyhow::Result<Vec<String>> {
@@ -371,65 +345,63 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         t3_running: running(home)?,
         ..Default::default()
     };
-    let known: Known = toml::from_str(include_str!("../../known_schemas.toml"))?;
-    let expected: BTreeMap<_, _> = known
-        .objects
-        .into_iter()
-        .map(|o| (o.name, (o.kind, o.tbl_name, normalized(&o.sql))))
-        .collect();
-    let mut stmt =
-        db.prepare("SELECT name,type,tbl_name,coalesce(sql,'') FROM sqlite_master ORDER BY name")?;
-    let actual: BTreeMap<_, _> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    normalized(&r.get::<_, String>(3)?),
-                ),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(_, (_, table, _))| TABLES.contains(&table.as_str()))
-        .collect();
-    for name in expected
-        .keys()
-        .chain(actual.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let (want, have) = (expected.get(name), actual.get(name));
-        if want == have {
+    // Footprint check: only what the INSERTs write. A missing table or written
+    // column, or a new NOT NULL column without a default that we don't write,
+    // would make an INSERT fail — everything else is ignored entirely.
+    let mut footprint: Vec<(String, Vec<(i64, String, rusqlite::types::Value, i64, rusqlite::types::Value, i64, i64)>)> =
+        Vec::new();
+    for (table, columns) in WRITE_COLUMNS {
+        let mut stmt = db.prepare(&format!(
+            "PRAGMA table_xinfo(\"{}\")",
+            table.replace('"', "\"\"")
+        ))?;
+        let rows: Vec<(i64, String, rusqlite::types::Value, i64, rusqlite::types::Value, i64, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            report.findings.push(GuardFinding {
+                location: (*table).into(),
+                expected: "table".into(),
+                actual: "missing".into(),
+            });
+            footprint.push(((*table).into(), rows));
             continue;
         }
-        // A plain index only speeds up T3's reads, and T3 nightlies add them often.
-        // Dropping one can't affect writes. A new one passes when it can't make an
-        // INSERT fail either: plain columns, at most an equality filter (see
-        // `harmless_index`). Expression indexes, unique indexes, tables and
-        // triggers still stop the import.
-        let plain_index = |o: &(String, String, String)| o.0 == "index" && o.2.starts_with("create index ");
-        match (want, have) {
-            (None, Some(new)) if plain_index(new) && harmless_index(db, name, &new.2) => {
-                report.warnings.push(format!("T3 added an index this version doesn't know yet: {name} on {}", new.1));
-                continue;
+        let present: std::collections::BTreeSet<&str> =
+            rows.iter().map(|r| r.1.as_str()).collect();
+        for column in *columns {
+            if !present.contains(column) {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: "column".into(),
+                    actual: "missing".into(),
+                });
             }
-            (Some(old), None) if plain_index(old) => {
-                report.warnings.push(format!("T3 dropped an index: {name} on {}", old.1));
-                continue;
-            }
-            _ => {}
         }
-        let describe = |o: Option<&(String, String, String)>| match o {
-            Some((kind, table, sql)) if sql.is_empty() => format!("{kind} on {table}"),
-            Some((_, _, sql)) => sql.clone(),
-            None => "nothing".to_string(),
-        };
-        report.findings.push(GuardFinding {
-            location: format!("sqlite_master.{name}"),
-            expected: describe(want),
-            actual: describe(have),
-        });
+        for (_, name, _, notnull, dflt, _, hidden) in &rows {
+            if *notnull == 1
+                && matches!(dflt, rusqlite::types::Value::Null)
+                && *hidden == 0
+                && !columns.contains(&name.as_str())
+            {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{name}"),
+                    expected: "nullable or with a default (t3-import doesn't write it)".into(),
+                    actual: "NOT NULL without default".into(),
+                });
+            }
+        }
+        footprint.push(((*table).into(), rows));
     }
     if report.findings.is_empty() {
         let version: Option<i64> = db.query_row("SELECT schema_version FROM orchestration_v2_projection_metadata WHERE projection_name='thread-projections'", [], |r| r.get(0)).optional()?;
@@ -443,7 +415,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         sample_payloads(db, &mut report)?;
     }
     if !report.findings.is_empty() {
-        let fingerprint = hex::encode(Sha256::digest(format!("{actual:?}").as_bytes()));
+        let fingerprint = hex::encode(Sha256::digest(format!("{footprint:?}").as_bytes()));
         let findings = report
             .findings
             .iter()
@@ -456,7 +428,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
-            "T3 version: {}\nSchema fingerprint: {fingerprint}\n\n{findings}",
+            "T3 version: {}\nFootprint fingerprint: {fingerprint}\n\n{findings}",
             t3_version(home)
         );
         report.issue_url = Some(format!(
@@ -901,36 +873,5 @@ mod process_tests {
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700))?;
         assert_eq!(t3_version(&home), "fixture-version");
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod index_tests {
-    use super::*;
-
-    fn tolerated(ddl: &str, name: &str) -> bool {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE t(a TEXT, b TEXT, c INTEGER);").unwrap();
-        db.execute_batch(ddl).unwrap();
-        let sql: String =
-            db.query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| r.get(0)).unwrap();
-        harmless_index(&db, name, &normalized(&sql))
-    }
-
-    #[test]
-    fn only_column_indexes_with_equality_filters_pass() {
-        assert!(tolerated("CREATE INDEX i ON t(a, b DESC)", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' AND c = 2", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'it''s and more'", "i"));
-        // The index T3 0.0.46 added.
-        assert!(tolerated(
-            "CREATE INDEX i ON t(a, b DESC, c DESC)\n    WHERE a = 'error' AND b = 'failed'\n",
-            "i"
-        ));
-        // Expressions can raise errors on insert.
-        assert!(!tolerated("CREATE INDEX i ON t(abs(c))", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE abs(c) > 0", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' OR c = 1", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b > 'x'", "i"));
     }
 }

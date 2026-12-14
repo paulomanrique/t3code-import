@@ -1,5 +1,8 @@
 //! Encoded contract models. Optional fields track historical wire compatibility;
-//! required nullable fields must still be present. Unknown object keys are rejected.
+//! required nullable fields must still be present. Unknown keys are ignored:
+//! T3 adds optional fields often and must still read its own older rows, so a
+//! new key can't be one T3 requires; a missing required field or a type change
+//! on a field we model still fails.
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +21,7 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Null<T> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Selection {
     #[serde(
         default,
@@ -50,7 +53,7 @@ pub enum Scalar {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Lineage {
     pub parent_thread_id: Null<String>,
     pub relationship_to_parent: Null<Relationship>,
@@ -58,7 +61,7 @@ pub struct Lineage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LinkedPr {
     pub project_id: String,
     pub repository: String,
@@ -67,7 +70,7 @@ pub struct LinkedPr {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrActor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_bot: Option<bool>,
@@ -77,7 +80,7 @@ pub struct PrActor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrSnapshot {
     pub state: String,
     pub title: String,
@@ -143,7 +146,7 @@ pub struct PrSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrLayer {
     pub number: u64,
     pub head_branch: String,
@@ -151,7 +154,7 @@ pub struct PrLayer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrStack {
     pub kind: String,
     pub id: String,
@@ -162,7 +165,7 @@ pub struct PrStack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrWatch {
     pub started_at: IsoDate,
     pub head_sha: Null<String>,
@@ -195,7 +198,7 @@ pub struct PrWatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PrLink {
     pub host: String,
     pub repository: String,
@@ -221,21 +224,21 @@ pub struct PrLink {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestTime {
     pub request_id: String,
     pub started_at: IsoDate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestFailure {
     pub request_id: String,
     pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LimitRecovery {
     #[serde(
         default,
@@ -255,7 +258,7 @@ pub struct LimitRecovery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadFork {
     Run {
         #[serde(rename = "threadId")]
@@ -280,7 +283,7 @@ pub enum ThreadFork {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub created_by: Actor,
     pub creation_source: Creation,
@@ -401,10 +404,10 @@ pub struct Thread {
     pub guest_share: Option<Null<Never>>,
     #[serde(
         default,
-        deserialize_with = "optional",
+        deserialize_with = "optional_nullable",
         skip_serializing_if = "Option::is_none"
     )]
-    pub opens: Option<Opens>,
+    pub opens: Option<Null<Opens>>,
 }
 
 /// Uninhabited: a field typed with it only accepts what `Null` allows (null).
@@ -412,16 +415,22 @@ pub struct Thread {
 pub enum Never {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Opens {
     pub opened_at: u64,
     pub score: serde_json::Number,
-    /// Only ever observed empty.
-    pub picks: Vec<Never>,
+    pub picks: Vec<OpenPick>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPick {
+    pub at: u64,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeRef {
     pub driver: String,
     pub native_id: Null<String>,
@@ -441,7 +450,7 @@ pub struct NativeRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderFork {
     pub provider_thread_id: String,
     #[serde(
@@ -459,7 +468,7 @@ pub struct ProviderFork {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct BackgroundTask {
     pub task_id: String,
     #[serde(
@@ -484,14 +493,14 @@ pub struct BackgroundTask {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Cost {
     pub amount: f64,
     pub currency: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub used_tokens: u64,
     #[serde(
@@ -593,7 +602,7 @@ pub struct Usage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeMetadata {
     #[serde(
         default,
@@ -628,14 +637,14 @@ pub struct NativeMetadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AttachmentBudget {
     pub bytes_used: u64,
     pub pages_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Goal {
     pub objective: String,
     pub status: String,
@@ -672,7 +681,7 @@ pub struct Goal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderThread {
     pub id: String,
     pub driver: String,
@@ -716,7 +725,7 @@ pub struct ProviderThread {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Notification {
     pub source: NotificationSource,
     pub outcome: String,
@@ -730,14 +739,14 @@ pub struct Notification {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Context {
     pub version: u64,
     pub records: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Attachment {
     #[serde(rename = "type")]
     pub type_: String,
@@ -754,7 +763,7 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DelegatedCompletion {
     pub parent_run_id: String,
     pub generation: u64,
@@ -762,7 +771,7 @@ pub struct DelegatedCompletion {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     #[serde(
         default,
@@ -815,7 +824,7 @@ pub struct Message {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct UserItem {
     #[serde(
         default,
@@ -890,7 +899,7 @@ pub struct UserItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AssistantItem {
     #[serde(
         default,
@@ -944,7 +953,7 @@ pub struct AssistantItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -971,7 +980,7 @@ pub struct Metadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSource {
     pub provider: ImportProvider,
     pub provider_instance_id: String,
@@ -985,7 +994,7 @@ pub struct ImportSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Runtime {
     #[serde(
         default,
@@ -1056,7 +1065,7 @@ pub struct Runtime {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ClaudeCursor {
     pub thread_id: String,
     pub resume: String,
@@ -1081,13 +1090,13 @@ pub struct ClaudeCursor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CodexCursor {
     pub thread_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenCodeCursor {
     pub schema_version: u64,
     pub session_id: String,
@@ -1100,13 +1109,12 @@ pub enum SelectionOptions {
     Legacy(BTreeMap<String, Scalar>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OptionEntry {
     pub id: String,
     pub value: Scalar,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct NotificationSource {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,14 +1151,13 @@ pub enum AttachmentSource {
     Pasted(PastedSource),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PastedSource {
     #[serde(rename = "_tag")]
     pub tag: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SnapshotSource {
     pub kind: String,
     pub captured_at: IsoDate,
@@ -1183,7 +1190,7 @@ pub struct SnapshotSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Bounds {
     pub x: u64,
     pub y: u64,
@@ -1192,7 +1199,7 @@ pub struct Bounds {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessibilityState {
     #[serde(
         default,
@@ -1251,7 +1258,7 @@ pub struct AccessibilityState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessibilityNode {
     pub role: String,
     #[serde(
@@ -1289,14 +1296,14 @@ pub struct AccessibilityNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ImageSize {
     pub width: u64,
     pub height: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "format", deny_unknown_fields)]
+#[serde(tag = "format")]
 pub enum Accessibility {
     #[serde(rename = "flat-text")]
     FlatText { text: String, truncated: bool },

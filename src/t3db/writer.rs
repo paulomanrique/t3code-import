@@ -653,6 +653,7 @@ fn event(
     rows: &mut Vec<WrittenRow>,
 ) -> anyhow::Result<()> {
     guard::validate("metadata", metadata)?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,causation_event_id,correlation_id,actor_kind,payload_json,metadata_json,application_event_version)
         VALUES (?1,'thread',?2,coalesce((SELECT max(stream_version)+1 FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?2),0),?3,?4,NULL,NULL,NULL,'server',?5,?6,2)", params![id,thread,kind,at,payload,metadata])?;
     rows.push(WrittenRow::capture(
@@ -716,6 +717,7 @@ fn write_thread(
         &encoded::<payload::Metadata>(json!({"providerInstanceId":r.provider_instance_id}))?,
         &mut rows,
     )?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,archived_at,deleted_at,payload_json,provider_instance_id) VALUES (?1,?2,?3,?4,'full-access','default',?5,?6,?7,NULL,NULL,?8,?4)", params![id,project.id,title,r.provider_instance_id,provider_id,created,updated,thread])?;
     let keep = options
         .max_messages
@@ -751,6 +753,7 @@ fn write_thread(
             "{}",
             &mut rows,
         )?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,NULL,NULL,?3,0,?4,?4,?5)", params![message_id,id,role,at,msg])?;
         rows.push(WrittenRow::capture(
             db,
@@ -780,7 +783,9 @@ fn write_thread(
             "{}",
             &mut rows,
         )?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,parent_item_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,NULL,NULL,NULL,NULL,NULL,?3,?4,'completed',?5,?6)", params![item_id,id,(index+1) as i64,kind,at,item])?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_turn_item_positions(thread_id,turn_item_id,ordinal) VALUES (?1,?2,?3)", params![id,item_id,(index+1) as i64])?;
         rows.push(WrittenRow::capture(
             db,
@@ -817,6 +822,7 @@ fn write_thread(
     }
     let provider_projection = encoded::<payload::ProviderThread>(provider_projection)?;
     guard::validate("provider-thread", &provider_projection)?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,owner_node_id,provider,provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,payload_json,driver,provider_instance_id) VALUES (?1,?2,NULL,?3,NULL,'idle',NULL,NULL,?4,?5,?6,?3)", params![provider_id,id,r.provider_instance_id,updated,provider_projection,s.provider.driver()])?;
     // All intermediate activity timestamps are superseded by the final provider event.
     rows.push(WrittenRow::capture(
@@ -857,6 +863,7 @@ fn write_thread(
     }
     let runtime = encoded::<payload::Runtime>(runtime)?;
     guard::validate("runtime", &runtime)?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json,provider_instance_id) VALUES (?1,?2,?2,'full-access','stopped',?3,?4,?5,?6) ON CONFLICT(thread_id) DO UPDATE SET runtime_payload_json=excluded.runtime_payload_json", params![id,s.provider.driver(),updated,cursor,runtime,r.provider_instance_id])?;
     rows.push(WrittenRow::capture(
         db,
@@ -866,6 +873,7 @@ fn write_thread(
     )?);
     // Runtime inserts also change last_insert_rowid: derive the actual final event sequence.
     let sequence: i64 = db.query_row("SELECT max(sequence) FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread'", [], |r| r.get(0))?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES ('thread-projections',2,?1,?2) ON CONFLICT(projection_name) DO UPDATE SET schema_version=2,last_sequence=excluded.last_sequence,updated_at=excluded.updated_at", params![sequence,iso(Utc::now())])?;
     rows.push(WrittenRow::capture(
         db,
