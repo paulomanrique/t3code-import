@@ -497,21 +497,20 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     )?;
     let report = check(&home)?;
     assert!(report.ok(), "{}", findings(&report));
-    // A type change on a field we write still fails closed. Set a written
-    // field (`createdAt`, an ISO date — `IsoDate` rejects non-dates) to the
-    // private string: the finding must describe the mismatch without ever
-    // echoing the value. (`opens` would also work as a type check, but the
-    // importer never writes it, so sampling no longer looks at it.)
-    let (thread_id, raw): (String, String) = db.query_row(
-        "SELECT thread_id,payload_json FROM orchestration_v2_projection_threads LIMIT 1",
+    // A type change on a field we write still fails closed. Put the private
+    // string in a written numeric field (a turn item's `ordinal`), where serde's
+    // own error would quote the value: the finding must describe the mismatch
+    // without ever echoing it.
+    let (item_id, raw): (String, String) = db.query_row(
+        "SELECT turn_item_id,payload_json FROM orchestration_v2_projection_turn_items WHERE type='user_message' LIMIT 1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut payload: Value = serde_json::from_str(&raw)?;
-    payload["createdAt"] = json!("PRIVATE-THREAD-CONTENT");
+    payload["ordinal"] = json!("PRIVATE-THREAD-CONTENT");
     db.execute(
-        "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=? WHERE thread_id=?",
-        params![serde_json::to_string(&payload)?, thread_id],
+        "UPDATE orchestration_v2_projection_turn_items SET updated_at='2099-01-01T00:00:00.000Z',payload_json=? WHERE turn_item_id=?",
+        params![serde_json::to_string(&payload)?, item_id],
     )?;
     let report = check(&home)?;
     assert!(!report.ok());
@@ -519,7 +518,7 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
         report
             .findings
             .iter()
-            .any(|f| f.location.contains("orchestration_v2_projection_threads.thread")),
+            .any(|f| f.location.contains("orchestration_v2_projection_turn_items.user_message")),
         "{}",
         findings(&report)
     );
@@ -577,7 +576,14 @@ fn written_keys_match_what_the_fixture_imports_write() -> anyhow::Result<()> {
     let (_dir, home) = fixture_database()?;
     let claude = request(&home, Provider::Claude, "b8b32222-2222-4222-8222-222222222222")?;
     let codex = request(&home, Provider::Codex, "written-keys-codex")?;
-    import(&home, vec![claude, codex], &ImportOptions::default(), &mut |_| {})?;
+    let grok = request(&home, Provider::Grok, "written-keys-grok")?;
+    let opencode = request(&home, Provider::OpenCode, "written-keys-opencode")?;
+    import(
+        &home,
+        vec![claude, codex, grok, opencode],
+        &ImportOptions::default(),
+        &mut |_| {},
+    )?;
     let db = guard::readonly(&home)?;
     let mut observed: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
@@ -664,16 +670,19 @@ fn written_keys_match_what_the_fixture_imports_write() -> anyhow::Result<()> {
             "SELECT runtime_payload_json FROM provider_session_runtime WHERE runtime_payload_json IS NOT NULL",
         )?,
     )?;
-    for driver in ["claudeAgent", "codex"] {
-        collect(
-            match driver {
-                "claudeAgent" => "claudeAgent",
-                _ => "codex",
-            },
-            rows_of(&format!(
-                "SELECT resume_cursor_json FROM provider_session_runtime WHERE provider_name='{driver}' AND resume_cursor_json IS NOT NULL"
-            ))?,
-        )?;
+    // Every non-null cursor, keyed by its driver, so a cursor for a driver
+    // WRITTEN_KEYS doesn't list shows up as an unexpected kind below.
+    let cursors: Vec<(String, String)> = db
+        .prepare("SELECT provider_name,resume_cursor_json FROM provider_session_runtime WHERE resume_cursor_json IS NOT NULL AND resume_cursor_json!='null'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (driver, raw) in cursors {
+        let kind: &'static str = match driver.as_str() {
+            "claudeAgent" => "claudeAgent",
+            "codex" => "codex",
+            other => panic!("unexpected resume cursor written for driver {other}"),
+        };
+        collect(kind, vec![raw])?;
     }
     // Keys in WRITTEN_KEYS emitted only for other providers (Grok/OpenCode),
     // which this fixture never imports, so they cannot be observed here.
@@ -710,6 +719,12 @@ fn written_keys_match_what_the_fixture_imports_write() -> anyhow::Result<()> {
             allowed
         );
     }
+    // Compare the whole map, not just the declared kinds: a kind the import
+    // writes but WRITTEN_KEYS lacks (or the reverse) must fail too.
+    let declared: std::collections::BTreeSet<&str> =
+        guard::WRITTEN_KEYS.iter().map(|(k, _)| *k).collect();
+    let seen: std::collections::BTreeSet<&str> = observed.keys().copied().collect();
+    assert_eq!(declared, seen, "kinds written vs WRITTEN_KEYS");
     Ok(())
 }
 #[test]
