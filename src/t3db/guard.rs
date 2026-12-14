@@ -1,21 +1,266 @@
 use super::{T3Home, payload};
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use sysinfo::{Pid, System};
 
 const GITHUB_REPO: &str = "paulomanrique/t3code-import";
-pub(super) const TABLES: [&str; 8] = [
-    "orchestration_events",
-    "orchestration_v2_projection_threads",
-    "orchestration_v2_projection_messages",
-    "orchestration_v2_projection_turn_items",
-    "orchestration_v2_projection_provider_threads",
-    "orchestration_v2_turn_item_positions",
-    "provider_session_runtime",
-    "orchestration_v2_projection_metadata",
+/// The only columns the importer's INSERTs write, per table. Everything else in
+/// the database — other columns, indexes, triggers, other tables — is ignored:
+/// a schema change matters only if it touches what those INSERTs write.
+pub(super) const WRITE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "orchestration_events",
+        &[
+            ("event_id", "TEXT"),
+            ("aggregate_kind", "TEXT"),
+            ("stream_id", "TEXT"),
+            ("stream_version", "INTEGER"),
+            ("event_type", "TEXT"),
+            ("occurred_at", "TEXT"),
+            ("command_id", "TEXT"),
+            ("causation_event_id", "TEXT"),
+            ("correlation_id", "TEXT"),
+            ("actor_kind", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("metadata_json", "TEXT"),
+            ("application_event_version", "INTEGER"),
+        ],
+    ),
+    (
+        "orchestration_v2_projection_threads",
+        &[
+            ("thread_id", "TEXT"),
+            ("project_id", "TEXT"),
+            ("title", "TEXT"),
+            ("default_provider", "TEXT"),
+            ("runtime_mode", "TEXT"),
+            ("interaction_mode", "TEXT"),
+            ("active_provider_thread_id", "TEXT"),
+            ("created_at", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("archived_at", "TEXT"),
+            ("deleted_at", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("provider_instance_id", "TEXT"),
+        ],
+    ),
+    (
+        "orchestration_v2_projection_messages",
+        &[
+            ("message_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("run_id", "TEXT"),
+            ("node_id", "TEXT"),
+            ("role", "TEXT"),
+            ("streaming", "INTEGER"),
+            ("created_at", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
+        ],
+    ),
+    (
+        "orchestration_v2_projection_turn_items",
+        &[
+            ("turn_item_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("run_id", "TEXT"),
+            ("node_id", "TEXT"),
+            ("provider_thread_id", "TEXT"),
+            ("provider_turn_id", "TEXT"),
+            ("parent_item_id", "TEXT"),
+            ("ordinal", "INTEGER"),
+            ("type", "TEXT"),
+            ("status", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
+        ],
+    ),
+    (
+        "orchestration_v2_turn_item_positions",
+        &[
+            ("thread_id", "TEXT"),
+            ("turn_item_id", "TEXT"),
+            ("ordinal", "INTEGER"),
+        ],
+    ),
+    (
+        "orchestration_v2_projection_provider_threads",
+        &[
+            ("provider_thread_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("owner_node_id", "TEXT"),
+            ("provider", "TEXT"),
+            ("provider_session_id", "TEXT"),
+            ("status", "TEXT"),
+            ("first_run_ordinal", "INTEGER"),
+            ("last_run_ordinal", "INTEGER"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("driver", "TEXT"),
+            ("provider_instance_id", "TEXT"),
+        ],
+    ),
+    (
+        "provider_session_runtime",
+        &[
+            ("thread_id", "TEXT"),
+            ("provider_name", "TEXT"),
+            ("adapter_key", "TEXT"),
+            ("runtime_mode", "TEXT"),
+            ("status", "TEXT"),
+            ("last_seen_at", "TEXT"),
+            ("resume_cursor_json", "TEXT"),
+            ("runtime_payload_json", "TEXT"),
+            ("provider_instance_id", "TEXT"),
+        ],
+    ),
+    (
+        "orchestration_v2_projection_metadata",
+        &[
+            ("projection_name", "TEXT"),
+            ("schema_version", "INTEGER"),
+            ("last_sequence", "INTEGER"),
+            ("updated_at", "TEXT"),
+        ],
+    ),
+];
+/// Top-level JSON keys the writer emits per sampled payload kind, derived from
+/// the `json!` payloads in writer.rs. A key emitted only sometimes (some
+/// providers, some rows) is still listed. Native sampling projects each row
+/// onto its kind's list before validating, so a type change in a field the
+/// importer never writes cannot block imports.
+pub(super) const WRITTEN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "thread",
+        &[
+            "createdBy",
+            "creationSource",
+            "id",
+            "projectId",
+            "title",
+            "providerInstanceId",
+            "modelSelection",
+            "runtimeMode",
+            "interactionMode",
+            "branch",
+            "worktreePath",
+            "linkedPullRequest",
+            "branchPullRequest",
+            "activeProviderThreadId",
+            "historyOrigin",
+            "lineage",
+            "forkedFrom",
+            "createdAt",
+            "updatedAt",
+            "archivedAt",
+            "settledOverride",
+            "settledAt",
+            "unsettledAt",
+            "snoozedUntil",
+            "snoozedAt",
+            "pinnedAt",
+            "pinOrderKey",
+            "activeOrderKey",
+            "lastVisitedAt",
+            "deletedAt",
+        ],
+    ),
+    (
+        "message",
+        &[
+            "createdBy",
+            "creationSource",
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "role",
+            "text",
+            "attachments",
+            "streaming",
+            "createdAt",
+            "updatedAt",
+        ],
+    ),
+    (
+        "user_message",
+        &[
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "providerThreadId",
+            "providerTurnId",
+            "nativeItemRef",
+            "parentItemId",
+            "ordinal",
+            "status",
+            "title",
+            "startedAt",
+            "completedAt",
+            "updatedAt",
+            "type",
+            "messageId",
+            "text",
+            "createdBy",
+            "creationSource",
+            "inputIntent",
+            "attachments",
+        ],
+    ),
+    (
+        "assistant_message",
+        &[
+            "id",
+            "threadId",
+            "runId",
+            "nodeId",
+            "providerThreadId",
+            "providerTurnId",
+            "nativeItemRef",
+            "parentItemId",
+            "ordinal",
+            "status",
+            "title",
+            "startedAt",
+            "completedAt",
+            "updatedAt",
+            "type",
+            "messageId",
+            "text",
+            "streaming",
+        ],
+    ),
+    (
+        "provider-thread",
+        &[
+            "id",
+            "driver",
+            "providerInstanceId",
+            "providerSessionId",
+            "appThreadId",
+            "ownerNodeId",
+            "nativeThreadRef",
+            "nativeConversationHeadRef",
+            "status",
+            "firstRunOrdinal",
+            "lastRunOrdinal",
+            "handoffIds",
+            "forkedFrom",
+            "pendingBackgroundTasks",
+            "createdAt",
+            "updatedAt",
+            "contextUsage",
+            "nativeMetadata",
+            "goal",
+        ],
+    ),
+    ("metadata", &["driver", "providerInstanceId"]),
+    ("runtime", &["cwd", "importedTranscripts"]),
+    ("claudeAgent", &["threadId", "resume"]),
+    ("codex", &["threadId"]),
 ];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -51,134 +296,6 @@ impl GuardReport {
 pub fn check(home: &T3Home) -> anyhow::Result<GuardReport> {
     let db = readonly(home)?;
     check_connection(home, &db)
-}
-
-#[derive(Deserialize)]
-struct Known {
-    objects: Vec<SchemaObject>,
-}
-#[derive(Deserialize)]
-struct SchemaObject {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    tbl_name: String,
-    sql: String,
-}
-
-/// Ignore SQL layout and keyword case, preserving quoted identifiers and literals.
-fn normalized(sql: &str) -> String {
-    let mut result = String::new();
-    let mut quote = None;
-    let mut word_gap = false;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            result.push(c);
-            if c == q {
-                quote = None;
-            }
-        } else if matches!(c, '\'' | '"' | '`' | '[') {
-            if word_gap && result.chars().last().is_some_and(|c| c.is_alphanumeric()) {
-                result.push(' ');
-            }
-            word_gap = false;
-            quote = Some(if c == '[' { ']' } else { c });
-            result.push(c);
-        } else if c.is_whitespace() {
-            word_gap = true;
-        } else {
-            if word_gap
-                && c.is_alphanumeric()
-                && result
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            {
-                result.push(' ');
-            }
-            result.push(c.to_ascii_lowercase());
-            word_gap = false;
-        }
-    }
-    result
-}
-
-/// True for a non-unique index whose keys are plain columns and whose filter, if
-/// any, is `column = literal` joined by AND. Building such an index entry can't
-/// fail, so it can't reject a row. Anything with an expression (in the keys or
-/// the filter) could raise an error on insert, so it isn't accepted blindly.
-fn harmless_index(db: &Connection, name: &str, normalized_sql: &str) -> bool {
-    let columns_only = db
-        .prepare(&format!("PRAGMA index_xinfo(\"{}\")", name.replace('"', "\"\"")))
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(5)?)))?
-                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()
-        })
-        // cid -2 is an expression; key = 1 marks the indexed terms (rowid is cid -1, key 0).
-        .is_ok_and(|cols| !cols.is_empty() && cols.iter().all(|&(cid, key)| key == 0 || cid >= 0));
-    columns_only && simple_filter(normalized_sql)
-}
-
-/// The text after the column list is empty or `where a='x' and b=2 …`.
-fn simple_filter(sql: &str) -> bool {
-    let Some(open) = sql.find(" on ").and_then(|on| sql[on..].find('(').map(|i| on + i)) else {
-        return false;
-    };
-    let Some(close) = sql[open..].find(')').map(|i| open + i) else {
-        return false;
-    };
-    let rest = sql[close + 1..].trim();
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(mut rest) = rest.strip_prefix("where") else {
-        return false;
-    };
-    loop {
-        rest = rest.trim_start();
-        let ident = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
-        if ident == 0 {
-            return false;
-        }
-        rest = rest[ident..].trim_start();
-        let Some(r) = rest.strip_prefix('=') else {
-            return false;
-        };
-        rest = r.trim_start();
-        if let Some(r) = rest.strip_prefix('\'') {
-            // A string literal; '' is an escaped quote.
-            let mut chars = r.char_indices().peekable();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                if c == '\'' {
-                    if chars.peek().is_some_and(|&(_, n)| n == '\'') {
-                        chars.next();
-                    } else {
-                        end = Some(i);
-                        break;
-                    }
-                }
-            }
-            let Some(end) = end else {
-                return false;
-            };
-            rest = &r[end + 1..];
-        } else {
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 {
-                return false;
-            }
-            rest = &rest[digits..];
-        }
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return true;
-        }
-        match rest.strip_prefix("and") {
-            Some(r) => rest = r,
-            None => return false,
-        }
-    }
 }
 
 pub(super) fn running(home: &T3Home) -> anyhow::Result<Vec<String>> {
@@ -363,70 +480,211 @@ pub(super) fn process_for_home(
     default_home.is_some_and(|p| p == home.base)
 }
 
+fn declared_type(value: &rusqlite::types::Value) -> String {
+    match value {
+        rusqlite::types::Value::Text(t) => t.clone(),
+        rusqlite::types::Value::Null => String::new(),
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Real(x) => x.to_string(),
+        rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// SQLite column affinity from a declared type, in SQLite's rule order.
+fn affinity_of(declared: &str) -> &'static str {
+    let upper = declared.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "INTEGER"
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        "TEXT"
+    } else if upper.contains("BLOB") || declared.trim().is_empty() {
+        "BLOB"
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+/// A default of SQL NULL counts as no default, whatever its spelling or case.
+fn is_null_default(dflt: &rusqlite::types::Value) -> bool {
+    match dflt {
+        rusqlite::types::Value::Null => true,
+        rusqlite::types::Value::Text(t) => {
+            let mut text = t.trim();
+            loop {
+                let stripped = text
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(str::trim);
+                match stripped {
+                    Some(inner) => text = inner,
+                    None => break,
+                }
+            }
+            text.eq_ignore_ascii_case("NULL")
+        }
+        _ => false,
+    }
+}
+
+/// `None` for an ordinary table, otherwise the finding's `actual` text.
+fn table_kind_actual(db: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT type, sql FROM sqlite_master WHERE name=?1",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => Some("missing".into()),
+        Some((kind, _sql)) if kind != "table" => Some(kind),
+        Some((_, sql)) => {
+            let sql = sql.unwrap_or_default();
+            if sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+                Some("virtual table".into())
+            } else {
+                None
+            }
+        }
+    })
+}
+
+/// In a WITHOUT ROWID table an INTEGER PRIMARY KEY is not a rowid alias:
+/// SQLite doesn't assign it.
+fn without_rowid(db: &Connection, table: &str) -> anyhow::Result<bool> {
+    // Ask SQLite rather than parsing the DDL (comments and string literals).
+    let wr: Option<i64> = db
+        .query_row(
+            "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?1",
+            [table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(wr == Some(1))
+}
+
 pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result<GuardReport> {
     let mut report = GuardReport {
         t3_running: running(home)?,
         ..Default::default()
     };
-    let known: Known = toml::from_str(include_str!("../../known_schemas.toml"))?;
-    let expected: BTreeMap<_, _> = known
-        .objects
-        .into_iter()
-        .map(|o| (o.name, (o.kind, o.tbl_name, normalized(&o.sql))))
-        .collect();
-    let mut stmt =
-        db.prepare("SELECT name,type,tbl_name,coalesce(sql,'') FROM sqlite_master ORDER BY name")?;
-    let actual: BTreeMap<_, _> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    normalized(&r.get::<_, String>(3)?),
-                ),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(_, (_, table, _))| TABLES.contains(&table.as_str()))
-        .collect();
-    for name in expected
-        .keys()
-        .chain(actual.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let (want, have) = (expected.get(name), actual.get(name));
-        if want == have {
+    // Footprint check: only what the INSERTs write. A missing table or written
+    // column, or a new NOT NULL column without a default that we don't write,
+    // would make an INSERT fail — everything else is ignored entirely.
+    let mut footprint: Vec<(String, Vec<(i64, String, rusqlite::types::Value, i64, rusqlite::types::Value, i64, i64)>)> =
+        Vec::new();
+    for (table, columns) in WRITE_COLUMNS {
+        if let Some(actual) = table_kind_actual(db, table)? {
+            report.findings.push(GuardFinding {
+                location: (*table).into(),
+                expected: "table".into(),
+                actual,
+            });
+            footprint.push(((*table).into(), Vec::new()));
             continue;
         }
-        // A plain index only speeds up T3's reads, and T3 nightlies add them often.
-        // Dropping one can't affect writes. A new one passes when it can't make an
-        // INSERT fail either: plain columns, at most an equality filter (see
-        // `harmless_index`). Expression indexes, unique indexes, tables and
-        // triggers still stop the import.
-        let plain_index = |o: &(String, String, String)| o.0 == "index" && o.2.starts_with("create index ");
-        match (want, have) {
-            (None, Some(new)) if plain_index(new) && harmless_index(db, name, &new.2) => {
-                report.warnings.push(format!("T3 added an index this version doesn't know yet: {name} on {}", new.1));
-                continue;
-            }
-            (Some(old), None) if plain_index(old) => {
-                report.warnings.push(format!("T3 dropped an index: {name} on {}", old.1));
-                continue;
-            }
-            _ => {}
+        let mut stmt = db.prepare(&format!(
+            "PRAGMA table_xinfo(\"{}\")",
+            table.replace('"', "\"\"")
+        ))?;
+        let rows: Vec<(i64, String, rusqlite::types::Value, i64, rusqlite::types::Value, i64, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            report.findings.push(GuardFinding {
+                location: (*table).into(),
+                expected: "table".into(),
+                actual: "missing".into(),
+            });
+            footprint.push(((*table).into(), rows));
+            continue;
         }
-        let describe = |o: Option<&(String, String, String)>| match o {
-            Some((kind, table, sql)) if sql.is_empty() => format!("{kind} on {table}"),
-            Some((_, _, sql)) => sql.clone(),
-            None => "nothing".to_string(),
-        };
-        report.findings.push(GuardFinding {
-            location: format!("sqlite_master.{name}"),
-            expected: describe(want),
-            actual: describe(have),
-        });
+        let written: std::collections::BTreeSet<&str> =
+            columns.iter().map(|(c, _)| *c).collect();
+        let pk_columns: Vec<&String> = rows
+            .iter()
+            .filter(|r| r.5 > 0)
+            .map(|r| &r.1)
+            .collect();
+        for (column, expected_affinity) in *columns {
+            let Some(row) = rows.iter().find(|r| r.1 == *column) else {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: "column".into(),
+                    actual: "missing".into(),
+                });
+                continue;
+            };
+            if row.6 != 0 {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: "writable column".into(),
+                    actual: "generated column".into(),
+                });
+            }
+            let declared = declared_type(&row.2);
+            let actual_affinity = affinity_of(&declared);
+            if actual_affinity != *expected_affinity {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: format!("{expected_affinity} column"),
+                    actual: format!("{declared} ({actual_affinity})"),
+                });
+            }
+        }
+        let has_rowid = !without_rowid(db, table)?;
+        for row in &rows {
+            let (_, name, ty, notnull, dflt, pk, hidden) = row;
+            let rowid_alias = has_rowid
+                && pk_columns.len() == 1
+                && *pk > 0
+                && declared_type(ty).trim().eq_ignore_ascii_case("INTEGER");
+            if *notnull == 1
+                && is_null_default(dflt)
+                && *hidden == 0
+                && !written.contains(name.as_str())
+                && !rowid_alias
+            {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{name}"),
+                    expected: "nullable or with a default (t3-import doesn't write it)".into(),
+                    actual: "NOT NULL without default".into(),
+                });
+            }
+        }
+        if *table == "orchestration_events" {
+            let sequence = rows.iter().find(|r| r.1 == "sequence");
+            let ok = sequence.is_some_and(|r| {
+                has_rowid
+                    && pk_columns.len() == 1
+                    && r.5 > 0
+                    && declared_type(&r.2).trim().eq_ignore_ascii_case("INTEGER")
+            });
+            if !ok {
+                let actual = match sequence {
+                    Some(r) => format!("{} (pk={})", declared_type(&r.2), r.5),
+                    None => "missing (pk=0)".into(),
+                };
+                report.findings.push(GuardFinding {
+                    location: "orchestration_events.sequence".into(),
+                    expected: "INTEGER PRIMARY KEY (assigned by SQLite)".into(),
+                    actual,
+                });
+            }
+        }
+        footprint.push(((*table).into(), rows));
     }
     if report.findings.is_empty() {
         let version: Option<i64> = db.query_row("SELECT schema_version FROM orchestration_v2_projection_metadata WHERE projection_name='thread-projections'", [], |r| r.get(0)).optional()?;
@@ -440,7 +698,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         sample_payloads(db, &mut report)?;
     }
     if !report.findings.is_empty() {
-        let fingerprint = hex::encode(Sha256::digest(format!("{actual:?}").as_bytes()));
+        let fingerprint = hex::encode(Sha256::digest(format!("{footprint:?}").as_bytes()));
         let findings = report
             .findings
             .iter()
@@ -453,7 +711,7 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
-            "T3 version: {}\nSchema fingerprint: {fingerprint}\n\n{findings}",
+            "T3 version: {}\nFootprint fingerprint: {fingerprint}\n\n{findings}",
             t3_version(home)
         );
         report.issue_url = Some(format!(
@@ -546,10 +804,84 @@ fn t3_version(home: &T3Home) -> String {
     "unknown".into()
 }
 
+/// First key path present in `input` but missing from `output`, if any.
+/// Paths name keys only, never values.
+fn missing_key_path(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+    path: &str,
+) -> Option<String> {
+    match (input, output) {
+        (serde_json::Value::Object(inp), serde_json::Value::Object(outp)) => {
+            for (key, value) in inp {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match outp.get(key) {
+                    None => return Some(child),
+                    Some(out_value) => {
+                        if let Some(missing) = missing_key_path(value, out_value, &child) {
+                            return Some(missing);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (serde_json::Value::Array(inp), serde_json::Value::Array(outp)) => {
+            for (i, value) in inp.iter().enumerate() {
+                let child = format!("{path}[{i}]");
+                match outp.get(i) {
+                    None => return Some(child),
+                    Some(out_value) => {
+                        if let Some(missing) = missing_key_path(value, out_value, &child) {
+                            return Some(missing);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (serde_json::Value::Object(inp), _) => Some(match inp.keys().next() {
+            Some(key) if path.is_empty() => key.clone(),
+            Some(key) => format!("{path}.{key}"),
+            None => path.to_owned(),
+        }),
+        (serde_json::Value::Array(inp), _) if !inp.is_empty() => Some(format!("{path}[0]")),
+        _ => None,
+    }
+}
+
+/// Fail if decoding `input` through a model and re-encoding it dropped any key.
+pub(super) fn check_lossless(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+) -> anyhow::Result<()> {
+    match missing_key_path(input, output, "") {
+        Some(path) => bail!("encoded payload lost key: {path}"),
+        None => Ok(()),
+    }
+}
+
 // Diagnostics describe types and field names only, never offending values or transcripts.
 pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
-    fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> anyhow::Result<()> {
-        serde_json::from_str::<T>(raw).map(|_| ()).map_err(|e| {
+    validate_inner(kind, raw, false)
+}
+
+/// Like [`validate`], plus the lossless check for payloads we wrote ourselves:
+/// re-encoding the decoded model must keep every key present in `raw`.
+pub(super) fn validate_written(kind: &str, raw: &str) -> anyhow::Result<()> {
+    validate_inner(kind, raw, true)
+}
+
+fn validate_inner(kind: &str, raw: &str, lossless: bool) -> anyhow::Result<()> {
+    fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
+        raw: &str,
+        lossless: bool,
+    ) -> anyhow::Result<()> {
+        let typed = serde_json::from_str::<T>(raw).map_err(|e| {
             let msg = e.to_string();
             let safe = if msg.starts_with("unknown field") || msg.starts_with("missing field") {
                 msg.split(',').next().unwrap_or("field mismatch").to_owned()
@@ -557,7 +889,15 @@ pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
                 "JSON type or shape mismatch".to_owned()
             };
             anyhow::anyhow!(safe)
-        })
+        })?;
+        if lossless {
+            let input: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|_| anyhow::anyhow!("invalid JSON"))?;
+            let output = serde_json::to_value(&typed)
+                .map_err(|_| anyhow::anyhow!("JSON type or shape mismatch"))?;
+            check_lossless(&input, &output)?;
+        }
+        Ok(())
     }
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("invalid JSON"))?;
@@ -580,16 +920,16 @@ pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
         );
     }
     match kind {
-        "thread" => decode::<payload::Thread>(raw),
-        "message" => decode::<payload::Message>(raw),
-        "user_message" => decode::<payload::UserItem>(raw),
-        "assistant_message" => decode::<payload::AssistantItem>(raw),
-        "provider-thread" => decode::<payload::ProviderThread>(raw),
-        "metadata" => decode::<payload::Metadata>(raw),
-        "runtime" => decode::<payload::Runtime>(raw),
-        "claudeAgent" => decode::<payload::ClaudeCursor>(raw),
-        "codex" => decode::<payload::CodexCursor>(raw),
-        "opencode" => decode::<payload::OpenCodeCursor>(raw),
+        "thread" => decode::<payload::Thread>(raw, lossless),
+        "message" => decode::<payload::Message>(raw, lossless),
+        "user_message" => decode::<payload::UserItem>(raw, lossless),
+        "assistant_message" => decode::<payload::AssistantItem>(raw, lossless),
+        "provider-thread" => decode::<payload::ProviderThread>(raw, lossless),
+        "metadata" => decode::<payload::Metadata>(raw, lossless),
+        "runtime" => decode::<payload::Runtime>(raw, lossless),
+        "claudeAgent" => decode::<payload::ClaudeCursor>(raw, lossless),
+        "codex" => decode::<payload::CodexCursor>(raw, lossless),
+        "opencode" => decode::<payload::OpenCodeCursor>(raw, lossless),
         _ => bail!("unsupported payload model"),
     }
 }
@@ -690,7 +1030,9 @@ fn sample_payloads(db: &Connection, report: &mut GuardReport) -> anyhow::Result<
         "SELECT runtime_payload_json FROM provider_session_runtime WHERE runtime_payload_json IS NOT NULL ORDER BY last_seen_at DESC LIMIT 200",
         "runtime",
     )?;
-    for driver in ["claudeAgent", "codex", "opencode"] {
+    // No "opencode" cursor: the writer never writes one (OpenCode gets no
+    // legacy cursor), so native OpenCode cursors are not sampled.
+    for driver in ["claudeAgent", "codex"] {
         sample(
             db,
             report,
@@ -731,7 +1073,22 @@ fn sample(
             .push(format!("No payload samples at {location}; structure only"));
     }
     for (i, row) in rows.iter().enumerate() {
-        if let Err(e) = validate(kind, row) {
+        // Project onto the keys the writer emits for this kind (nested values
+        // of kept keys stay whole), then run the lenient validate on that.
+        // A row that isn't a JSON object, or doesn't parse, falls through to
+        // validate as-is and fails exactly as before.
+        let projected = WRITTEN_KEYS
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .and_then(|(_, keys)| {
+                let mut value: serde_json::Value = serde_json::from_str(row).ok()?;
+                let serde_json::Value::Object(map) = &mut value else {
+                    return None;
+                };
+                map.retain(|key, _| keys.contains(&key.as_str()));
+                Some(serde_json::to_string(&value).ok()?)
+            });
+        if let Err(e) = validate(kind, projected.as_deref().unwrap_or(row)) {
             report.findings.push(GuardFinding {
                 location: format!("{location}.sample[{i}]"),
                 expected: format!("strict {kind} encoded contract"),
@@ -898,36 +1255,5 @@ mod process_tests {
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700))?;
         assert_eq!(t3_version(&home), "fixture-version");
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod index_tests {
-    use super::*;
-
-    fn tolerated(ddl: &str, name: &str) -> bool {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE t(a TEXT, b TEXT, c INTEGER);").unwrap();
-        db.execute_batch(ddl).unwrap();
-        let sql: String =
-            db.query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| r.get(0)).unwrap();
-        harmless_index(&db, name, &normalized(&sql))
-    }
-
-    #[test]
-    fn only_column_indexes_with_equality_filters_pass() {
-        assert!(tolerated("CREATE INDEX i ON t(a, b DESC)", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' AND c = 2", "i"));
-        assert!(tolerated("CREATE INDEX i ON t(a) WHERE b = 'it''s and more'", "i"));
-        // The index T3 0.0.46 added.
-        assert!(tolerated(
-            "CREATE INDEX i ON t(a, b DESC, c DESC)\n    WHERE a = 'error' AND b = 'failed'\n",
-            "i"
-        ));
-        // Expressions can raise errors on insert.
-        assert!(!tolerated("CREATE INDEX i ON t(abs(c))", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE abs(c) > 0", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b = 'x' OR c = 1", "i"));
-        assert!(!tolerated("CREATE INDEX i ON t(a) WHERE b > 'x'", "i"));
     }
 }

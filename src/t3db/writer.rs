@@ -511,8 +511,11 @@ fn check_owner(db: &Connection, provider_id: &str, id: &str) -> anyhow::Result<(
     }
     Ok(())
 }
-fn encoded<T: DeserializeOwned + Serialize>(value: Value) -> anyhow::Result<String> {
-    Ok(serde_json::to_string(&serde_json::from_value::<T>(value)?)?)
+pub(super) fn encoded<T: DeserializeOwned + Serialize>(value: Value) -> anyhow::Result<String> {
+    let typed = serde_json::from_value::<T>(value.clone())?;
+    let output = serde_json::to_value(&typed)?;
+    guard::check_lossless(&value, &output)?;
+    serde_json::to_string(&typed).map_err(Into::into)
 }
 fn iso(time: chrono::DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -525,6 +528,9 @@ struct WrittenRow {
     id: String,
     values: Vec<rusqlite::types::Value>,
     thread: Option<String>,
+    /// The row existed before the import (a runtime row we merged into): its
+    /// JSON is T3's, so it is checked leniently.
+    t3_owned: bool,
 }
 impl WrittenRow {
     fn capture(
@@ -549,6 +555,7 @@ impl WrittenRow {
             id: id.into(),
             values,
             thread: thread.map(str::to_owned),
+            t3_owned: false,
         })
     }
     fn read(
@@ -596,10 +603,26 @@ impl WrittenRow {
                 |r| r.get(0),
             )?),
         };
+        if self.table == "orchestration_events" {
+            let sequence: rusqlite::types::Value = db.query_row(
+                "SELECT sequence FROM orchestration_events WHERE event_id=?",
+                [&self.id],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                matches!(sequence, rusqlite::types::Value::Integer(_)),
+                "orchestration_events.sequence must be a non-null integer"
+            );
+        }
         if self.table == "provider_session_runtime" {
             let (driver,cursor): (String,Option<String>) = db.query_row("SELECT provider_name,resume_cursor_json FROM provider_session_runtime WHERE thread_id=?", [&self.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            // The upsert keeps an existing row's cursor, which is then T3's.
             if let Some(cursor) = cursor {
-                guard::validate(&driver, &cursor)?;
+                if self.t3_owned {
+                    guard::validate(&driver, &cursor)?;
+                } else {
+                    guard::validate_written(&driver, &cursor)?;
+                }
             }
         }
         if let Some(raw) = raw {
@@ -623,7 +646,7 @@ impl WrittenRow {
                         [&self.id],
                         |r| r.get(0),
                     )?;
-                    guard::validate("metadata", &metadata)?;
+                    guard::validate_written("metadata", &metadata)?;
                     match event_type.as_str() {
                         "thread.created" => "thread",
                         "message.updated" => "message",
@@ -636,7 +659,13 @@ impl WrittenRow {
                 }
                 _ => anyhow::bail!("unexpected inserted table"),
             };
-            guard::validate(kind, &raw)?;
+            // The runtime row is T3-owned after a merge: lenient there, strict
+            // (lossless) for rows that are entirely ours.
+            if self.t3_owned {
+                guard::validate(kind, &raw)?;
+            } else {
+                guard::validate_written(kind, &raw)?;
+            }
         }
         Ok(())
     }
@@ -653,6 +682,7 @@ fn event(
     rows: &mut Vec<WrittenRow>,
 ) -> anyhow::Result<()> {
     guard::validate("metadata", metadata)?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,command_id,causation_event_id,correlation_id,actor_kind,payload_json,metadata_json,application_event_version)
         VALUES (?1,'thread',?2,coalesce((SELECT max(stream_version)+1 FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?2),0),?3,?4,NULL,NULL,NULL,'server',?5,?6,2)", params![id,thread,kind,at,payload,metadata])?;
     rows.push(WrittenRow::capture(
@@ -716,6 +746,7 @@ fn write_thread(
         &encoded::<payload::Metadata>(json!({"providerInstanceId":r.provider_instance_id}))?,
         &mut rows,
     )?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,archived_at,deleted_at,payload_json,provider_instance_id) VALUES (?1,?2,?3,?4,'full-access','default',?5,?6,?7,NULL,NULL,?8,?4)", params![id,project.id,title,r.provider_instance_id,provider_id,created,updated,thread])?;
     let keep = options
         .max_messages
@@ -751,6 +782,7 @@ fn write_thread(
             "{}",
             &mut rows,
         )?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,NULL,NULL,?3,0,?4,?4,?5)", params![message_id,id,role,at,msg])?;
         rows.push(WrittenRow::capture(
             db,
@@ -780,7 +812,9 @@ fn write_thread(
             "{}",
             &mut rows,
         )?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,parent_item_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,NULL,NULL,NULL,NULL,NULL,?3,?4,'completed',?5,?6)", params![item_id,id,(index+1) as i64,kind,at,item])?;
+        // Columns listed in guard::WRITE_COLUMNS.
         db.execute("INSERT INTO orchestration_v2_turn_item_positions(thread_id,turn_item_id,ordinal) VALUES (?1,?2,?3)", params![id,item_id,(index+1) as i64])?;
         rows.push(WrittenRow::capture(
             db,
@@ -817,6 +851,7 @@ fn write_thread(
     }
     let provider_projection = encoded::<payload::ProviderThread>(provider_projection)?;
     guard::validate("provider-thread", &provider_projection)?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,owner_node_id,provider,provider_session_id,status,first_run_ordinal,last_run_ordinal,updated_at,payload_json,driver,provider_instance_id) VALUES (?1,?2,NULL,?3,NULL,'idle',NULL,NULL,?4,?5,?6,?3)", params![provider_id,id,r.provider_instance_id,updated,provider_projection,s.provider.driver()])?;
     // All intermediate activity timestamps are superseded by the final provider event.
     rows.push(WrittenRow::capture(
@@ -852,20 +887,28 @@ fn write_thread(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(Some(raw)) = existing {
-        runtime = merge_runtime(serde_json::from_str(&raw)?, runtime)?;
-    }
-    let runtime = encoded::<payload::Runtime>(runtime)?;
-    guard::validate("runtime", &runtime)?;
+    // Validate only our part losslessly. When a runtime row already exists it
+    // is T3-owned: merge into its JSON preserving every key, with no typed
+    // round trip of T3's fields.
+    let our_runtime = encoded::<payload::Runtime>(runtime.clone())?;
+    let t3_owned = existing.is_some();
+    let runtime = if let Some(Some(raw)) = existing {
+        let merged = merge_runtime(serde_json::from_str(&raw)?, runtime)?;
+        let merged = serde_json::to_string(&merged)?;
+        guard::validate("runtime", &merged)?;
+        merged
+    } else {
+        guard::validate("runtime", &our_runtime)?;
+        our_runtime
+    };
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json,provider_instance_id) VALUES (?1,?2,?2,'full-access','stopped',?3,?4,?5,?6) ON CONFLICT(thread_id) DO UPDATE SET runtime_payload_json=excluded.runtime_payload_json", params![id,s.provider.driver(),updated,cursor,runtime,r.provider_instance_id])?;
-    rows.push(WrittenRow::capture(
-        db,
-        "provider_session_runtime",
-        "thread_id",
-        &id,
-    )?);
+    let mut written = WrittenRow::capture(db, "provider_session_runtime", "thread_id", &id)?;
+    written.t3_owned = t3_owned;
+    rows.push(written);
     // Runtime inserts also change last_insert_rowid: derive the actual final event sequence.
     let sequence: i64 = db.query_row("SELECT max(sequence) FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread'", [], |r| r.get(0))?;
+    // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO orchestration_v2_projection_metadata(projection_name,schema_version,last_sequence,updated_at) VALUES ('thread-projections',2,?1,?2) ON CONFLICT(projection_name) DO UPDATE SET schema_version=2,last_sequence=excluded.last_sequence,updated_at=excluded.updated_at", params![sequence,iso(Utc::now())])?;
     rows.push(WrittenRow::capture(
         db,

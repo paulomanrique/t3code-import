@@ -70,4 +70,4 @@ Or download a binary from [Releases](https://github.com/paulomanrique/t3code-imp
 
 ## Reporting a database change
 
-If t3-import stops with "This version of T3 Code changed its database", open the link it prints. It fills in an issue with your T3 version and the tables or fields that differ, without any of your conversations. Support for the new shape usually needs only an update to the known schema list.
+If t3-import stops with "This T3 Code version changed its database.", open the link it prints. It fills in an issue with your T3 version and what differs, without any of your conversations. The check only looks at what an import writes: the columns it inserts into, any new required column it doesn't fill, the projection schema version, and the shape of the payload fields it writes. New tables, indexes, triggers and optional fields in T3 nightlies don't stop it.
