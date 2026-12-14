@@ -24,8 +24,9 @@ fn database_copy() -> anyhow::Result<Option<(tempfile::TempDir, T3Home)>> {
     let home = T3Home::detect(Some(dir.path().into()))?;
     Ok(Some((dir, home)))
 }
-// The fixture uses the exact guarded DDL, with only the read-only project catalog
-// added separately (T3's project projection is outside the guarded thread schema).
+// The fixture uses the captured T3 schema (testdata/t3_schema.toml), with only
+// the read-only project catalog added separately (T3's project projection is
+// outside the tables the import writes).
 fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("userdata"))?;
@@ -373,7 +374,13 @@ fn assert_native_shapes(db: &Connection, id: &str) -> anyhow::Result<()> {
         let native: String = db.query_row("SELECT payload_json FROM orchestration_events WHERE application_event_version=2 AND event_type=?1 AND event_id LIKE 'agent-session-import:v2:%' AND stream_id!=?2 AND (?3 IS NULL OR json_extract(payload_json,'$.type')=?3) AND (?4 IS NULL OR json_extract(payload_json,'$.role')=?4) ORDER BY sequence DESC LIMIT 1", params![kind,id,item_type,value.get("role").and_then(Value::as_str)], |r| r.get(0))?;
         assert_relative_key_order(&key_order(&raw)?, &key_order(&native)?);
         // Exact bytes after substituting variable identities, timestamps, text and placement.
+        // Restrict the native template to the keys present in ours first, so
+        // native-only optional keys (e.g. `opens`) don't break the comparison.
         let mut template: Value = serde_json::from_str(&native)?;
+        template
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| value.get(key).is_some());
         for key in object_keys(&value) {
             template[key] = value[key].clone();
         }
@@ -490,10 +497,19 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
     )?;
     let report = check(&home)?;
     assert!(report.ok(), "{}", findings(&report));
-    // A type change on a field we write still fails closed.
-    db.execute(
-        "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=json_set(payload_json,'$.createdAt',1234) WHERE thread_id=(SELECT thread_id FROM orchestration_v2_projection_threads LIMIT 1)",
+    // A type change on a field we write still fails closed. Set a modelled
+    // numeric field (`opens.openedAt`, a u64) to the private string: the
+    // finding must describe the mismatch without ever echoing the value.
+    let (thread_id, raw): (String, String) = db.query_row(
+        "SELECT thread_id,payload_json FROM orchestration_v2_projection_threads LIMIT 1",
         [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut payload: Value = serde_json::from_str(&raw)?;
+    payload["opens"] = json!({"openedAt":"PRIVATE-THREAD-CONTENT","score":1,"picks":[]});
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads SET updated_at='2099-01-01T00:00:00.000Z',payload_json=? WHERE thread_id=?",
+        params![serde_json::to_string(&payload)?, thread_id],
     )?;
     let report = check(&home)?;
     assert!(!report.ok());
@@ -502,6 +518,13 @@ fn structure_and_payload_drift_fail_closed() -> anyhow::Result<()> {
             .findings
             .iter()
             .any(|f| f.location.contains("orchestration_v2_projection_threads.thread")),
+        "{}",
+        findings(&report)
+    );
+    assert!(
+        report.findings.iter().all(|f| !f.location.contains("PRIVATE-THREAD-CONTENT")
+            && !f.expected.contains("PRIVATE-THREAD-CONTENT")
+            && !f.actual.contains("PRIVATE-THREAD-CONTENT")),
         "{}",
         findings(&report)
     );
@@ -1286,5 +1309,261 @@ fn import_fills_search_and_count_tables_through_triggers() -> anyhow::Result<()>
         |r| r.get(0),
     )?;
     assert_eq!(per_thread, 2);
+    Ok(())
+}
+
+// Rebuild the small positions table with the given column definitions, copying
+// rows with the given insert columns / select expressions.
+fn replace_positions(
+    db: &Connection,
+    columns_sql: &str,
+    insert_columns: &str,
+    select_exprs: &str,
+) -> anyhow::Result<()> {
+    db.execute_batch(&format!(
+        "PRAGMA legacy_alter_table=ON; \
+         DROP TABLE IF EXISTS orchestration_v2_turn_item_positions_replacement; \
+         CREATE TABLE orchestration_v2_turn_item_positions_replacement({columns_sql}); \
+         INSERT INTO orchestration_v2_turn_item_positions_replacement({insert_columns}) \
+           SELECT {select_exprs} FROM orchestration_v2_turn_item_positions; \
+         DROP TABLE orchestration_v2_turn_item_positions; \
+         ALTER TABLE orchestration_v2_turn_item_positions_replacement \
+           RENAME TO orchestration_v2_turn_item_positions; \
+         PRAGMA legacy_alter_table=OFF;"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn missing_write_table_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    db.execute("DROP TABLE provider_session_runtime", [])?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(!report.ok());
+    assert!(
+        report.findings.iter().any(|f| f.location == "provider_session_runtime"
+            && f.expected == "table"
+            && f.actual == "missing"),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn view_in_place_of_write_table_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    db.execute_batch(
+        "DROP TABLE provider_session_runtime; \
+         CREATE VIEW provider_session_runtime AS SELECT 'x' AS thread_id;",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(!report.ok());
+    assert!(
+        report.findings.iter().any(|f| f.location == "provider_session_runtime"
+            && f.expected == "table"
+            && f.actual == "view"),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_written_column_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    replace_positions(
+        &db,
+        "\"thread_id\" TEXT NOT NULL, \"turn_item_id\" TEXT NOT NULL, \
+         \"ordinal\" INTEGER GENERATED ALWAYS AS (1) VIRTUAL, \
+         PRIMARY KEY (\"thread_id\", \"turn_item_id\")",
+        "\"thread_id\",\"turn_item_id\"",
+        "\"thread_id\",\"turn_item_id\"",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.location == "orchestration_v2_turn_item_positions.ordinal"
+                && f.expected == "writable column"
+                && f.actual == "generated column"
+        }),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn not_null_default_null_column_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    replace_positions(
+        &db,
+        "\"thread_id\" TEXT NOT NULL, \"turn_item_id\" TEXT NOT NULL, \
+         \"ordinal\" INTEGER NOT NULL, \
+         \"x_null_default\" TEXT NOT NULL DEFAULT (NULL), \
+         PRIMARY KEY (\"thread_id\", \"turn_item_id\"), UNIQUE (\"thread_id\", \"ordinal\")",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\",\"x_null_default\"",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\",''",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.location == "orchestration_v2_turn_item_positions.x_null_default"
+                && f.actual == "NOT NULL without default"
+        }),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn rowid_alias_primary_key_not_reported() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    replace_positions(
+        &db,
+        "\"thread_id\" TEXT NOT NULL, \"turn_item_id\" TEXT NOT NULL, \
+         \"ordinal\" INTEGER NOT NULL, \"x_alias\" INTEGER PRIMARY KEY NOT NULL",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\",\"x_alias\"",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\",rowid",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.location == "orchestration_v2_turn_item_positions.x_alias"),
+        "{}",
+        findings(&report)
+    );
+    assert!(report.ok(), "{}", findings(&report));
+    Ok(())
+}
+
+#[test]
+fn written_column_affinity_mismatch_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    replace_positions(
+        &db,
+        "\"thread_id\" TEXT NOT NULL, \"turn_item_id\" TEXT NOT NULL, \
+         \"ordinal\" TEXT NOT NULL, \
+         PRIMARY KEY (\"thread_id\", \"turn_item_id\"), UNIQUE (\"thread_id\", \"ordinal\")",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\"",
+        "\"thread_id\",\"turn_item_id\",\"ordinal\"",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.location == "orchestration_v2_turn_item_positions.ordinal"
+                && f.expected == "INTEGER column"
+                && f.actual == "TEXT (TEXT)"
+        }),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn event_sequence_not_primary_key_fails() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let db = Connection::open(home.db_path())?;
+    db.execute_batch(
+        "PRAGMA legacy_alter_table=ON; \
+         DROP TABLE IF EXISTS orchestration_events_replacement; \
+         CREATE TABLE orchestration_events_replacement( \
+           sequence INTEGER, event_id TEXT NOT NULL UNIQUE, aggregate_kind TEXT NOT NULL, \
+           stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL, event_type TEXT NOT NULL, \
+           occurred_at TEXT NOT NULL, command_id TEXT, causation_event_id TEXT, \
+           correlation_id TEXT, actor_kind TEXT NOT NULL, payload_json TEXT NOT NULL, \
+           metadata_json TEXT NOT NULL, application_event_version INTEGER NOT NULL DEFAULT 1); \
+         INSERT INTO orchestration_events_replacement \
+           SELECT sequence,event_id,aggregate_kind,stream_id,stream_version,event_type, \
+             occurred_at,command_id,causation_event_id,correlation_id,actor_kind, \
+             payload_json,metadata_json,application_event_version FROM orchestration_events; \
+         DROP TABLE orchestration_events; \
+         ALTER TABLE orchestration_events_replacement RENAME TO orchestration_events; \
+         PRAGMA legacy_alter_table=OFF;",
+    )?;
+    drop(db);
+    let report = check(&home)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.location == "orchestration_events.sequence"
+                && f.expected == "INTEGER PRIMARY KEY (assigned by SQLite)"
+                && f.actual == "INTEGER (pk=0)"
+        }),
+        "{}",
+        findings(&report)
+    );
+    Ok(())
+}
+
+#[test]
+fn encoded_rejects_misspelled_key() {
+    let err = writer::encoded::<payload::Metadata>(json!({"providerInstaceId":"secret-value"}))
+        .unwrap_err();
+    assert!(err.to_string().contains("providerInstaceId"), "{err}");
+    assert!(!err.to_string().contains("secret-value"), "{err}");
+}
+
+#[test]
+fn runtime_merge_preserves_t3_unknown_keys() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let req = request(&home, Provider::Codex, "runtime-unknown-keys")?;
+    let id = thread_id_for("codex", "runtime-unknown-keys");
+    let existing_entry = json!({
+        "provider":"codex","providerInstanceId":"codex","providerSessionId":"other-session",
+        "filePath":"/other","size":0,"mtimeMs":null,"device":0,"inode":null,
+        "birthtimeMs":null,"futureEntryKey":"keep-me-entry"
+    });
+    let existing = json!({
+        "cwd":"/old","futureTopKey":"keep-me-top","importedTranscripts":[existing_entry]
+    });
+    let db = Connection::open(home.db_path())?;
+    db.execute(
+        "INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,runtime_payload_json,provider_instance_id) VALUES (?1,'codex','codex','full-access','stopped','2026-10-01T12:00:00.000Z',?2,'codex')",
+        params![id, serde_json::to_string(&existing)?],
+    )?;
+    drop(db);
+    let report = import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    assert_eq!(report.imported, vec![id.clone()]);
+    let db = Connection::open(home.db_path())?;
+    let raw: String = db.query_row(
+        "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id=?",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let runtime: Value = serde_json::from_str(&raw)?;
+    assert_eq!(runtime["futureTopKey"], "keep-me-top");
+    let entries = runtime["importedTranscripts"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["futureEntryKey"], "keep-me-entry");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["providerSessionId"] == "runtime-unknown-keys"),
+        "{runtime}"
+    );
     Ok(())
 }

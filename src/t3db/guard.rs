@@ -9,116 +9,120 @@ const GITHUB_REPO: &str = "paulomanrique/t3code-import";
 /// The only columns the importer's INSERTs write, per table. Everything else in
 /// the database — other columns, indexes, triggers, other tables — is ignored:
 /// a schema change matters only if it touches what those INSERTs write.
-pub(super) const WRITE_COLUMNS: &[(&str, &[&str])] = &[
+pub(super) const WRITE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
     (
         "orchestration_events",
         &[
-            "event_id",
-            "aggregate_kind",
-            "stream_id",
-            "stream_version",
-            "event_type",
-            "occurred_at",
-            "command_id",
-            "causation_event_id",
-            "correlation_id",
-            "actor_kind",
-            "payload_json",
-            "metadata_json",
-            "application_event_version",
+            ("event_id", "TEXT"),
+            ("aggregate_kind", "TEXT"),
+            ("stream_id", "TEXT"),
+            ("stream_version", "INTEGER"),
+            ("event_type", "TEXT"),
+            ("occurred_at", "TEXT"),
+            ("command_id", "TEXT"),
+            ("causation_event_id", "TEXT"),
+            ("correlation_id", "TEXT"),
+            ("actor_kind", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("metadata_json", "TEXT"),
+            ("application_event_version", "INTEGER"),
         ],
     ),
     (
         "orchestration_v2_projection_threads",
         &[
-            "thread_id",
-            "project_id",
-            "title",
-            "default_provider",
-            "runtime_mode",
-            "interaction_mode",
-            "active_provider_thread_id",
-            "created_at",
-            "updated_at",
-            "archived_at",
-            "deleted_at",
-            "payload_json",
-            "provider_instance_id",
+            ("thread_id", "TEXT"),
+            ("project_id", "TEXT"),
+            ("title", "TEXT"),
+            ("default_provider", "TEXT"),
+            ("runtime_mode", "TEXT"),
+            ("interaction_mode", "TEXT"),
+            ("active_provider_thread_id", "TEXT"),
+            ("created_at", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("archived_at", "TEXT"),
+            ("deleted_at", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("provider_instance_id", "TEXT"),
         ],
     ),
     (
         "orchestration_v2_projection_messages",
         &[
-            "message_id",
-            "thread_id",
-            "run_id",
-            "node_id",
-            "role",
-            "streaming",
-            "created_at",
-            "updated_at",
-            "payload_json",
+            ("message_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("run_id", "TEXT"),
+            ("node_id", "TEXT"),
+            ("role", "TEXT"),
+            ("streaming", "INTEGER"),
+            ("created_at", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
         ],
     ),
     (
         "orchestration_v2_projection_turn_items",
         &[
-            "turn_item_id",
-            "thread_id",
-            "run_id",
-            "node_id",
-            "provider_thread_id",
-            "provider_turn_id",
-            "parent_item_id",
-            "ordinal",
-            "type",
-            "status",
-            "updated_at",
-            "payload_json",
+            ("turn_item_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("run_id", "TEXT"),
+            ("node_id", "TEXT"),
+            ("provider_thread_id", "TEXT"),
+            ("provider_turn_id", "TEXT"),
+            ("parent_item_id", "TEXT"),
+            ("ordinal", "INTEGER"),
+            ("type", "TEXT"),
+            ("status", "TEXT"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
         ],
     ),
     (
         "orchestration_v2_turn_item_positions",
-        &["thread_id", "turn_item_id", "ordinal"],
+        &[
+            ("thread_id", "TEXT"),
+            ("turn_item_id", "TEXT"),
+            ("ordinal", "INTEGER"),
+        ],
     ),
     (
         "orchestration_v2_projection_provider_threads",
         &[
-            "provider_thread_id",
-            "thread_id",
-            "owner_node_id",
-            "provider",
-            "provider_session_id",
-            "status",
-            "first_run_ordinal",
-            "last_run_ordinal",
-            "updated_at",
-            "payload_json",
-            "driver",
-            "provider_instance_id",
+            ("provider_thread_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("owner_node_id", "TEXT"),
+            ("provider", "TEXT"),
+            ("provider_session_id", "TEXT"),
+            ("status", "TEXT"),
+            ("first_run_ordinal", "INTEGER"),
+            ("last_run_ordinal", "INTEGER"),
+            ("updated_at", "TEXT"),
+            ("payload_json", "TEXT"),
+            ("driver", "TEXT"),
+            ("provider_instance_id", "TEXT"),
         ],
     ),
     (
         "provider_session_runtime",
         &[
-            "thread_id",
-            "provider_name",
-            "adapter_key",
-            "runtime_mode",
-            "status",
-            "last_seen_at",
-            "resume_cursor_json",
-            "runtime_payload_json",
-            "provider_instance_id",
+            ("thread_id", "TEXT"),
+            ("provider_name", "TEXT"),
+            ("adapter_key", "TEXT"),
+            ("runtime_mode", "TEXT"),
+            ("status", "TEXT"),
+            ("last_seen_at", "TEXT"),
+            ("resume_cursor_json", "TEXT"),
+            ("runtime_payload_json", "TEXT"),
+            ("provider_instance_id", "TEXT"),
         ],
     ),
     (
         "orchestration_v2_projection_metadata",
         &[
-            "projection_name",
-            "schema_version",
-            "last_sequence",
-            "updated_at",
+            ("projection_name", "TEXT"),
+            ("schema_version", "INTEGER"),
+            ("last_sequence", "INTEGER"),
+            ("updated_at", "TEXT"),
         ],
     ),
 ];
@@ -340,6 +344,77 @@ pub(super) fn process_for_home(
     default_home.is_some_and(|p| p == home.base)
 }
 
+fn declared_type(value: &rusqlite::types::Value) -> String {
+    match value {
+        rusqlite::types::Value::Text(t) => t.clone(),
+        rusqlite::types::Value::Null => String::new(),
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Real(x) => x.to_string(),
+        rusqlite::types::Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// SQLite column affinity from a declared type, in SQLite's rule order.
+fn affinity_of(declared: &str) -> &'static str {
+    let upper = declared.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "INTEGER"
+    } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
+        "TEXT"
+    } else if upper.contains("BLOB") || declared.trim().is_empty() {
+        "BLOB"
+    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+/// A default of SQL NULL counts as no default, whatever its spelling or case.
+fn is_null_default(dflt: &rusqlite::types::Value) -> bool {
+    match dflt {
+        rusqlite::types::Value::Null => true,
+        rusqlite::types::Value::Text(t) => {
+            let mut text = t.trim();
+            loop {
+                let stripped = text
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(str::trim);
+                match stripped {
+                    Some(inner) => text = inner,
+                    None => break,
+                }
+            }
+            text.eq_ignore_ascii_case("NULL")
+        }
+        _ => false,
+    }
+}
+
+/// `None` for an ordinary table, otherwise the finding's `actual` text.
+fn table_kind_actual(db: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT type, sql FROM sqlite_master WHERE name=?1",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => Some("missing".into()),
+        Some((kind, _sql)) if kind != "table" => Some(kind),
+        Some((_, sql)) => {
+            let sql = sql.unwrap_or_default();
+            if sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+                Some("virtual table".into())
+            } else {
+                None
+            }
+        }
+    })
+}
+
 pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result<GuardReport> {
     let mut report = GuardReport {
         t3_running: running(home)?,
@@ -351,6 +426,15 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
     let mut footprint: Vec<(String, Vec<(i64, String, rusqlite::types::Value, i64, rusqlite::types::Value, i64, i64)>)> =
         Vec::new();
     for (table, columns) in WRITE_COLUMNS {
+        if let Some(actual) = table_kind_actual(db, table)? {
+            report.findings.push(GuardFinding {
+                location: (*table).into(),
+                expected: "table".into(),
+                actual,
+            });
+            footprint.push(((*table).into(), Vec::new()));
+            continue;
+        }
         let mut stmt = db.prepare(&format!(
             "PRAGMA table_xinfo(\"{}\")",
             table.replace('"', "\"\"")
@@ -377,27 +461,73 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
             footprint.push(((*table).into(), rows));
             continue;
         }
-        let present: std::collections::BTreeSet<&str> =
-            rows.iter().map(|r| r.1.as_str()).collect();
-        for column in *columns {
-            if !present.contains(column) {
+        let written: std::collections::BTreeSet<&str> =
+            columns.iter().map(|(c, _)| *c).collect();
+        let pk_columns: Vec<&String> = rows
+            .iter()
+            .filter(|r| r.5 > 0)
+            .map(|r| &r.1)
+            .collect();
+        for (column, expected_affinity) in *columns {
+            let Some(row) = rows.iter().find(|r| r.1 == *column) else {
                 report.findings.push(GuardFinding {
                     location: format!("{table}.{column}"),
                     expected: "column".into(),
                     actual: "missing".into(),
                 });
+                continue;
+            };
+            if row.6 != 0 {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: "writable column".into(),
+                    actual: "generated column".into(),
+                });
+            }
+            let declared = declared_type(&row.2);
+            let actual_affinity = affinity_of(&declared);
+            if actual_affinity != *expected_affinity {
+                report.findings.push(GuardFinding {
+                    location: format!("{table}.{column}"),
+                    expected: format!("{expected_affinity} column"),
+                    actual: format!("{declared} ({actual_affinity})"),
+                });
             }
         }
-        for (_, name, _, notnull, dflt, _, hidden) in &rows {
+        for row in &rows {
+            let (_, name, ty, notnull, dflt, pk, hidden) = row;
+            let rowid_alias = pk_columns.len() == 1
+                && *pk > 0
+                && declared_type(ty).trim().eq_ignore_ascii_case("INTEGER");
             if *notnull == 1
-                && matches!(dflt, rusqlite::types::Value::Null)
+                && is_null_default(dflt)
                 && *hidden == 0
-                && !columns.contains(&name.as_str())
+                && !written.contains(name.as_str())
+                && !rowid_alias
             {
                 report.findings.push(GuardFinding {
                     location: format!("{table}.{name}"),
                     expected: "nullable or with a default (t3-import doesn't write it)".into(),
                     actual: "NOT NULL without default".into(),
+                });
+            }
+        }
+        if *table == "orchestration_events" {
+            let sequence = rows.iter().find(|r| r.1 == "sequence");
+            let ok = sequence.is_some_and(|r| {
+                pk_columns.len() == 1
+                    && r.5 > 0
+                    && declared_type(&r.2).trim().eq_ignore_ascii_case("INTEGER")
+            });
+            if !ok {
+                let actual = match sequence {
+                    Some(r) => format!("{} (pk={})", declared_type(&r.2), r.5),
+                    None => "missing (pk=0)".into(),
+                };
+                report.findings.push(GuardFinding {
+                    location: "orchestration_events.sequence".into(),
+                    expected: "INTEGER PRIMARY KEY (assigned by SQLite)".into(),
+                    actual,
                 });
             }
         }
@@ -521,10 +651,84 @@ fn t3_version(home: &T3Home) -> String {
     "unknown".into()
 }
 
+/// First key path present in `input` but missing from `output`, if any.
+/// Paths name keys only, never values.
+fn missing_key_path(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+    path: &str,
+) -> Option<String> {
+    match (input, output) {
+        (serde_json::Value::Object(inp), serde_json::Value::Object(outp)) => {
+            for (key, value) in inp {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match outp.get(key) {
+                    None => return Some(child),
+                    Some(out_value) => {
+                        if let Some(missing) = missing_key_path(value, out_value, &child) {
+                            return Some(missing);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (serde_json::Value::Array(inp), serde_json::Value::Array(outp)) => {
+            for (i, value) in inp.iter().enumerate() {
+                let child = format!("{path}[{i}]");
+                match outp.get(i) {
+                    None => return Some(child),
+                    Some(out_value) => {
+                        if let Some(missing) = missing_key_path(value, out_value, &child) {
+                            return Some(missing);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (serde_json::Value::Object(inp), _) => Some(match inp.keys().next() {
+            Some(key) if path.is_empty() => key.clone(),
+            Some(key) => format!("{path}.{key}"),
+            None => path.to_owned(),
+        }),
+        (serde_json::Value::Array(inp), _) if !inp.is_empty() => Some(format!("{path}[0]")),
+        _ => None,
+    }
+}
+
+/// Fail if decoding `input` through a model and re-encoding it dropped any key.
+pub(super) fn check_lossless(
+    input: &serde_json::Value,
+    output: &serde_json::Value,
+) -> anyhow::Result<()> {
+    match missing_key_path(input, output, "") {
+        Some(path) => bail!("encoded payload lost key: {path}"),
+        None => Ok(()),
+    }
+}
+
 // Diagnostics describe types and field names only, never offending values or transcripts.
 pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
-    fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> anyhow::Result<()> {
-        serde_json::from_str::<T>(raw).map(|_| ()).map_err(|e| {
+    validate_inner(kind, raw, false)
+}
+
+/// Like [`validate`], plus the lossless check for payloads we wrote ourselves:
+/// re-encoding the decoded model must keep every key present in `raw`.
+pub(super) fn validate_written(kind: &str, raw: &str) -> anyhow::Result<()> {
+    validate_inner(kind, raw, true)
+}
+
+fn validate_inner(kind: &str, raw: &str, lossless: bool) -> anyhow::Result<()> {
+    fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
+        raw: &str,
+        lossless: bool,
+    ) -> anyhow::Result<()> {
+        let typed = serde_json::from_str::<T>(raw).map_err(|e| {
             let msg = e.to_string();
             let safe = if msg.starts_with("unknown field") || msg.starts_with("missing field") {
                 msg.split(',').next().unwrap_or("field mismatch").to_owned()
@@ -532,7 +736,15 @@ pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
                 "JSON type or shape mismatch".to_owned()
             };
             anyhow::anyhow!(safe)
-        })
+        })?;
+        if lossless {
+            let input: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|_| anyhow::anyhow!("invalid JSON"))?;
+            let output = serde_json::to_value(&typed)
+                .map_err(|_| anyhow::anyhow!("JSON type or shape mismatch"))?;
+            check_lossless(&input, &output)?;
+        }
+        Ok(())
     }
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("invalid JSON"))?;
@@ -555,16 +767,16 @@ pub(super) fn validate(kind: &str, raw: &str) -> anyhow::Result<()> {
         );
     }
     match kind {
-        "thread" => decode::<payload::Thread>(raw),
-        "message" => decode::<payload::Message>(raw),
-        "user_message" => decode::<payload::UserItem>(raw),
-        "assistant_message" => decode::<payload::AssistantItem>(raw),
-        "provider-thread" => decode::<payload::ProviderThread>(raw),
-        "metadata" => decode::<payload::Metadata>(raw),
-        "runtime" => decode::<payload::Runtime>(raw),
-        "claudeAgent" => decode::<payload::ClaudeCursor>(raw),
-        "codex" => decode::<payload::CodexCursor>(raw),
-        "opencode" => decode::<payload::OpenCodeCursor>(raw),
+        "thread" => decode::<payload::Thread>(raw, lossless),
+        "message" => decode::<payload::Message>(raw, lossless),
+        "user_message" => decode::<payload::UserItem>(raw, lossless),
+        "assistant_message" => decode::<payload::AssistantItem>(raw, lossless),
+        "provider-thread" => decode::<payload::ProviderThread>(raw, lossless),
+        "metadata" => decode::<payload::Metadata>(raw, lossless),
+        "runtime" => decode::<payload::Runtime>(raw, lossless),
+        "claudeAgent" => decode::<payload::ClaudeCursor>(raw, lossless),
+        "codex" => decode::<payload::CodexCursor>(raw, lossless),
+        "opencode" => decode::<payload::OpenCodeCursor>(raw, lossless),
         _ => bail!("unsupported payload model"),
     }
 }

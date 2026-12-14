@@ -511,8 +511,11 @@ fn check_owner(db: &Connection, provider_id: &str, id: &str) -> anyhow::Result<(
     }
     Ok(())
 }
-fn encoded<T: DeserializeOwned + Serialize>(value: Value) -> anyhow::Result<String> {
-    Ok(serde_json::to_string(&serde_json::from_value::<T>(value)?)?)
+pub(super) fn encoded<T: DeserializeOwned + Serialize>(value: Value) -> anyhow::Result<String> {
+    let typed = serde_json::from_value::<T>(value.clone())?;
+    let output = serde_json::to_value(&typed)?;
+    guard::check_lossless(&value, &output)?;
+    serde_json::to_string(&typed).map_err(Into::into)
 }
 fn iso(time: chrono::DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -596,10 +599,21 @@ impl WrittenRow {
                 |r| r.get(0),
             )?),
         };
+        if self.table == "orchestration_events" {
+            let sequence: rusqlite::types::Value = db.query_row(
+                "SELECT sequence FROM orchestration_events WHERE event_id=?",
+                [&self.id],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                matches!(sequence, rusqlite::types::Value::Integer(_)),
+                "orchestration_events.sequence must be a non-null integer"
+            );
+        }
         if self.table == "provider_session_runtime" {
             let (driver,cursor): (String,Option<String>) = db.query_row("SELECT provider_name,resume_cursor_json FROM provider_session_runtime WHERE thread_id=?", [&self.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
             if let Some(cursor) = cursor {
-                guard::validate(&driver, &cursor)?;
+                guard::validate_written(&driver, &cursor)?;
             }
         }
         if let Some(raw) = raw {
@@ -623,7 +637,7 @@ impl WrittenRow {
                         [&self.id],
                         |r| r.get(0),
                     )?;
-                    guard::validate("metadata", &metadata)?;
+                    guard::validate_written("metadata", &metadata)?;
                     match event_type.as_str() {
                         "thread.created" => "thread",
                         "message.updated" => "message",
@@ -636,7 +650,13 @@ impl WrittenRow {
                 }
                 _ => anyhow::bail!("unexpected inserted table"),
             };
-            guard::validate(kind, &raw)?;
+            // The runtime row is T3-owned after a merge: lenient there, strict
+            // (lossless) for rows that are entirely ours.
+            if self.table == "provider_session_runtime" {
+                guard::validate(kind, &raw)?;
+            } else {
+                guard::validate_written(kind, &raw)?;
+            }
         }
         Ok(())
     }
@@ -858,11 +878,19 @@ fn write_thread(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(Some(raw)) = existing {
-        runtime = merge_runtime(serde_json::from_str(&raw)?, runtime)?;
-    }
-    let runtime = encoded::<payload::Runtime>(runtime)?;
-    guard::validate("runtime", &runtime)?;
+    // Validate only our part losslessly. When a runtime row already exists it
+    // is T3-owned: merge into its JSON preserving every key, with no typed
+    // round trip of T3's fields.
+    let our_runtime = encoded::<payload::Runtime>(runtime.clone())?;
+    let runtime = if let Some(Some(raw)) = existing {
+        let merged = merge_runtime(serde_json::from_str(&raw)?, runtime)?;
+        let merged = serde_json::to_string(&merged)?;
+        guard::validate("runtime", &merged)?;
+        merged
+    } else {
+        guard::validate("runtime", &our_runtime)?;
+        our_runtime
+    };
     // Columns listed in guard::WRITE_COLUMNS.
     db.execute("INSERT INTO provider_session_runtime(thread_id,provider_name,adapter_key,runtime_mode,status,last_seen_at,resume_cursor_json,runtime_payload_json,provider_instance_id) VALUES (?1,?2,?2,'full-access','stopped',?3,?4,?5,?6) ON CONFLICT(thread_id) DO UPDATE SET runtime_payload_json=excluded.runtime_payload_json", params![id,s.provider.driver(),updated,cursor,runtime,r.provider_instance_id])?;
     rows.push(WrittenRow::capture(

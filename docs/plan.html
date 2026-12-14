@@ -136,7 +136,7 @@
     <h3>3. Guarda de compatibilidade (fail-closed, sem amarrar versão)</h3>
     <ul>
       <li><strong>Não travamos por versão do T3</strong> — o nightly sai várias vezes ao dia. A guarda olha só o que importa: as tabelas que vamos tocar e os dados que já estão nelas.</li>
-      <li><strong>Estrutura:</strong> SQL completo em <code>sqlite_master</code> (colunas, tipos, NOT NULL, defaults, PK/UNIQUE, índices, triggers) das 8 tabelas, normalizado e comparado com o conjunto aceito em <code>known_schemas.toml</code>; mais <code>schema_version</code> da projeção (hoje 2). Migrations que não mexem nessas tabelas não importam.</li>
+      <li><strong>Estrutura:</strong> uma checagem de footprint — só o que os INSERTs escrevem: cada uma das 8 tabelas precisa ser uma tabela comum, cada coluna escrita precisa existir, ser gravável e ter a afinidade esperada, nenhuma coluna não escrita pode ser NOT NULL sem default (exceto o alias de rowid), <code>orchestration_events.sequence</code> precisa ser INTEGER PRIMARY KEY; mais <code>schema_version</code> da projeção (hoje 2). O resto do schema é ignorado: mudanças que não tocam essas tabelas/colunas não importam.</li>
       <li><strong>Formato dos dados (pega o que a DDL não pega):</strong> lê uma amostra recente e grande de linhas existentes de cada tabela (payload de thread, mensagem, turn item <code>user_message</code>/<code>assistant_message</code>, provider-thread, <code>metadata_json</code> de eventos, <code>resumeCursor</code>) e valida contra os modelos do t3-import em modo estrito: chave desconhecida, chave obrigatória ausente ou tipo diferente → trava. Assim, se o T3 adicionar um campo ao payload de thread, a gente percebe pela primeira thread nova que ele gravar.</li>
       <li>Banco vazio (sem amostras) → só a checagem estrutural vale, e o app avisa isso.</li>
       <li><strong>Pós-escrita:</strong> dentro da mesma transação, relê o que gravou e passa pelo mesmo validador antes do commit.</li>
@@ -170,7 +170,7 @@
       <li><strong>Referência:</strong> o mesmo transcript normalizado é escrito pelo caminho real do T3 (<code>EventSink.write</code> + bookkeeping de runtime/<code>importedTranscripts</code>) num banco migrado. <strong>Candidato:</strong> o Rust escreve no mesmo estado inicial. Compara as 8 tabelas coluna a coluna (JSON canônico).</li>
       <li>Lê os eventos gravados pelo Rust de volta via <code>OrchestrationEventStore</code> (decode completo contra os contracts) e verifica que as projeções são o que <code>apply</code> produziria.</li>
       <li>Cenários: banco vazio, banco populado, import repetido, thread grande, colisão de provider-thread id. <code>ProjectionMaintenance.verify</code> como checagem extra (não substitui o diff).</li>
-      <li>O oráculo não é um portão de runtime: é aviso antecipado. Job agendado contra o <code>main</code>/nightly roda o diff; se passar e a DDL ou o formato de payload mudou, gera a atualização de <code>known_schemas.toml</code> e dos modelos para revisão; se falhar, abre issue no repo do t3-import.</li>
+      <li>O oráculo não é um portão de runtime: é aviso antecipado. Job agendado contra o <code>main</code>/nightly roda o diff; se passar e a DDL ou o formato de payload mudou, gera a atualização dos modelos e da lista de colunas escritas (<code>WRITE_COLUMNS</code>) para revisão; se falhar, abre issue no repo do t3-import.</li>
     </ul></div>
 
   <div class="card">
@@ -201,7 +201,7 @@
       <tr><td><code>src/t3db/writer.rs</code></td><td>Backup, transação, eventos + projeções + runtime + metadata.</td></tr>
       <tr><td><code>src/t3db/projects.rs</code></td><td>Lookup de projetos e chamada a <code>t3 project add</code>.</td></tr>
       <tr><td><code>src/tui/</code></td><td>Picker, filtros, opções, confirmação.</td></tr>
-      <tr><td><code>known_schemas.toml</code></td><td>Fingerprints validados por versão do T3.</td></tr>
+      <tr><td><code>src/t3db/guard.rs</code> (<code>WRITE_COLUMNS</code>)</td><td>Checagem de footprint: tabelas e colunas que o import escreve, com a afinidade esperada de cada uma.</td></tr>
       <tr><td><code>oracle/</code></td><td>Harness TS que compara contra o <code>ProjectionStore</code> real.</td></tr>
     </tbody>
   </table>
