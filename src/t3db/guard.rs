@@ -418,12 +418,15 @@ fn table_kind_actual(db: &Connection, table: &str) -> anyhow::Result<Option<Stri
 /// In a WITHOUT ROWID table an INTEGER PRIMARY KEY is not a rowid alias:
 /// SQLite doesn't assign it.
 fn without_rowid(db: &Connection, table: &str) -> anyhow::Result<bool> {
-    let sql: Option<String> = db
-        .query_row("SELECT sql FROM sqlite_master WHERE name=?1", [table], |r| r.get(0))
-        .optional()?
-        .flatten();
-    let sql = sql.unwrap_or_default().to_ascii_uppercase();
-    Ok(sql.split_whitespace().collect::<Vec<_>>().join(" ").contains("WITHOUT ROWID"))
+    // Ask SQLite rather than parsing the DDL (comments and string literals).
+    let wr: Option<i64> = db
+        .query_row(
+            "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?1",
+            [table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(wr == Some(1))
 }
 
 pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result<GuardReport> {

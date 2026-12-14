@@ -1555,6 +1555,18 @@ fn event_sequence_in_without_rowid_table_fails() -> anyhow::Result<()> {
 }
 
 #[test]
+fn without_rowid_text_in_a_default_is_not_misread() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    Connection::open(home.db_path())?.execute_batch(
+        "ALTER TABLE orchestration_events ADD COLUMN note TEXT DEFAULT 'WITHOUT ROWID'",
+    )?;
+    let report = check(&home)?;
+    assert!(report.ok(), "{}", findings(&report));
+    Ok(())
+}
+
+#[test]
 fn encoded_rejects_misspelled_key() {
     let err = writer::encoded::<payload::Metadata>(json!({"providerInstaceId":"secret-value"}))
         .unwrap_err();
