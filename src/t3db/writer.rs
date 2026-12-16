@@ -15,7 +15,6 @@ use super::{
     ImportOptions, ImportReport, ImportRequest, Progress, ProjectRef, Snapshot, T3Home, guard,
     payload, thread_id_for,
 };
-use super::home::plain;
 use crate::model::{Provider, Role};
 use anyhow::{Context, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -270,7 +269,7 @@ pub fn import(
         if request.placement.worktree_missing {
             report.warnings.push(format!(
                 "{id}: original working directory is missing; resume uses {}",
-                plain(&request.placement.workspace_root).display()
+                request.placement.workspace_root.display()
             ));
         }
         planned.push(request);
@@ -290,7 +289,7 @@ pub fn import(
         for root in needed {
             report
                 .warnings
-                .push(format!("Would create project: {}", plain(&root).display()));
+                .push(format!("Would create project: {}", root.display()));
         }
         report.warnings.push(
             "Dry run: imported entries are planned; no files or database rows were written".into(),
@@ -401,13 +400,12 @@ pub fn import(
 }
 
 fn add_project(cli: &Path, home: &T3Home, root: &Path) -> anyhow::Result<()> {
-    let base = plain(&home.base);
     let mut cmd = Command::new(cli);
     cmd.args(["project", "add"])
-        .arg(plain(root))
+        .arg(root)
         .arg("--base-dir")
-        .arg(&base)
-        .env("T3CODE_HOME", &base)
+        .arg(&home.base)
+        .env("T3CODE_HOME", &home.base)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]

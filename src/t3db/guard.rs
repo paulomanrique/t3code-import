@@ -334,9 +334,11 @@ pub(super) fn running_pids(home: &T3Home, processes: &System) -> anyhow::Result<
             Err(e) => return Err(e.into()),
         }
     }
-    let default_home = dirs::home_dir()
-        .map(|p| p.join(".t3"))
-        .map(|p| p.canonicalize().unwrap_or(p));
+    let default_home = dirs::home_dir().map(|p| p.join(".t3")).map(|p| {
+        p.canonicalize()
+            .map(|c| super::home::plain(&c))
+            .unwrap_or(p)
+    });
     for (pid, process) in processes.processes() {
         let pid = u64::from(pid.as_u32());
         if pid == u64::from(std::process::id()) {
@@ -352,7 +354,7 @@ pub(super) fn running_pids(home: &T3Home, processes: &System) -> anyhow::Result<
             found.entry(pid).or_insert_with(|| {
                 format!(
                     "PID {pid}: T3 server/app/service for {}",
-                    super::home::plain(&home.base).display()
+                    home.base.display()
                 )
             });
         }
@@ -365,9 +367,11 @@ pub(super) fn running_pids(home: &T3Home, processes: &System) -> anyhow::Result<
 /// server-runtime.json is not included: that file can be stale and its PID reused,
 /// so it may block an import but never justifies stopping a process.
 pub(super) fn t3_processes(home: &T3Home, processes: &System) -> BTreeMap<u64, u64> {
-    let default_home = dirs::home_dir()
-        .map(|p| p.join(".t3"))
-        .map(|p| p.canonicalize().unwrap_or(p));
+    let default_home = dirs::home_dir().map(|p| p.join(".t3")).map(|p| {
+        p.canonicalize()
+            .map(|c| super::home::plain(&c))
+            .unwrap_or(p)
+    });
     processes
         .processes()
         .iter()
@@ -471,8 +475,10 @@ pub(super) fn process_for_home(
             arg.strip_prefix("--base-dir=")
         };
         if let Some(path) = path {
+            // `home.base` is plain (no `\\?\`), so compare the plain form.
             return std::path::Path::new(path)
                 .canonicalize()
+                .map(|c| super::home::plain(&c))
                 .unwrap_or_else(|_| path.into())
                 == home.base;
         }
@@ -736,9 +742,11 @@ fn t3_version(home: &T3Home) -> String {
     .filter_map(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
     .filter_map(|v| v.get("pid").and_then(|p| p.as_u64()))
     .collect();
-    let default_home = dirs::home_dir()
-        .map(|p| p.join(".t3"))
-        .map(|p| p.canonicalize().unwrap_or(p));
+    let default_home = dirs::home_dir().map(|p| p.join(".t3")).map(|p| {
+        p.canonicalize()
+            .map(|c| super::home::plain(&c))
+            .unwrap_or(p)
+    });
     for (pid, process) in system.processes() {
         let argv: Vec<String> = process
             .cmd()
@@ -1135,6 +1143,31 @@ mod process_tests {
             home,
             default.then_some(home.base.as_path()),
         )
+    }
+    #[test]
+    fn base_dir_of_a_real_folder_matches_the_detected_home() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("userdata")).unwrap();
+        std::fs::write(dir.path().join("userdata/statev2.sqlite"), "").unwrap();
+        let home = T3Home::detect(Some(dir.path().into())).unwrap();
+        let given = dir.path().to_string_lossy().into_owned();
+        assert!(matches(
+            "/usr/local/bin/t3",
+            &["service", "run", "--base-dir", &given],
+            &home,
+            false
+        ));
+        #[cfg(windows)]
+        {
+            let verbatim = dir.path().canonicalize().unwrap();
+            assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+            assert!(matches(
+                "/usr/local/bin/t3",
+                &["service", "run", "--base-dir", &verbatim.to_string_lossy()],
+                &home,
+                false
+            ));
+        }
     }
     #[test]
     fn detects_server_service_app_and_respects_home() {

@@ -31,7 +31,7 @@ fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("userdata"))?;
     let home = T3Home {
-        base: dir.path().canonicalize()?,
+        base: super::home::plain(&dir.path().canonicalize()?),
     };
     let db = Connection::open(home.db_path())?;
     let known: toml::Value = toml::from_str(include_str!("testdata/t3_schema.toml"))?;
@@ -791,8 +791,22 @@ fn placement_reads_linked_worktree_and_head() -> anyhow::Result<()> {
         "ref: refs/heads/feature/test\n",
     )?;
     let p = resolve_placement(&work);
-    assert_eq!(p.workspace_root, main.canonicalize()?);
-    assert_eq!(p.worktree_path, Some(work.canonicalize()?));
+    assert_eq!(p.workspace_root, super::home::plain(&main.canonicalize()?));
+    assert_eq!(
+        p.worktree_path,
+        Some(super::home::plain(&work.canonicalize()?))
+    );
+    #[cfg(windows)]
+    {
+        assert!(!p.workspace_root.to_string_lossy().starts_with(r"\\?\"));
+        assert!(
+            !p.worktree_path
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(r"\\?\")
+        );
+    }
     assert_eq!(p.branch.as_deref(), Some("feature/test"));
     assert!(resolve_placement(&temp.path().join("gone")).worktree_missing);
     Ok(())
@@ -1131,6 +1145,53 @@ fn registered_missing_worktree_imports_under_owning_project() -> anyhow::Result<
     assert_eq!(thread["projectId"], project);
     assert_eq!(thread["branch"], "feature/gone");
     assert_eq!(thread["worktreePath"], json!(cwd));
+    Ok(())
+}
+
+#[test]
+fn linked_worktree_path_is_written_plain() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let Some((_dir, home)) = database_for_tests()? else {
+        return Ok(());
+    };
+    let main = home.base.join("main");
+    let work = home.base.join("work");
+    std::fs::create_dir_all(main.join(".git/worktrees/work"))?;
+    std::fs::create_dir(&work)?;
+    std::fs::write(
+        work.join(".git"),
+        format!("gitdir: {}\n", main.join(".git/worktrees/work").display()),
+    )?;
+    std::fs::write(main.join(".git/worktrees/work/commondir"), "../..\n")?;
+    std::fs::write(
+        main.join(".git/worktrees/work/HEAD"),
+        "ref: refs/heads/feature/live\n",
+    )?;
+    let project = snapshot(&home)?.projects[0].id.clone();
+    let db = Connection::open(home.db_path())?;
+    db.execute(
+        "UPDATE projection_projects SET workspace_root=? WHERE project_id=?",
+        params![main.to_string_lossy(), project],
+    )?;
+    let mut req = request(&home, Provider::Grok, "linked-live")?;
+    req.transcript.summary.cwd = work.clone();
+    req.placement = resolve_placement(&work);
+    let report = import(&home, vec![req], &ImportOptions::default(), &mut |p| {
+        assert!(!matches!(p, Progress::CreatingProject(_)));
+    })?;
+    assert_eq!(report.imported.len(), 1);
+    let raw: String = db.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id='import:grok:linked-live'", [], |r| r.get(0))?;
+    let thread: Value = serde_json::from_str(&raw)?;
+    assert_eq!(thread["projectId"], project);
+    assert_eq!(thread["branch"], "feature/live");
+    assert_eq!(thread["worktreePath"], json!(work));
+    #[cfg(windows)]
+    assert!(
+        !thread["worktreePath"]
+            .as_str()
+            .unwrap()
+            .starts_with(r"\\?\")
+    );
     Ok(())
 }
 

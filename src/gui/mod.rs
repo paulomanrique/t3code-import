@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -52,12 +52,12 @@ impl From<anyhow::Error> for Error {
             message: format!("{e:#}"),
             restarted: None,
             backup: failure
-                .and_then(|f| f.backup.as_ref().map(|p| shown(p))),
+                .and_then(|f| f.backup.as_ref().map(|p| p.to_string_lossy().into_owned())),
             projects_created: failure
                 .map(|f| {
                     f.projects_created
                         .iter()
-                        .map(|p| shown(p))
+                        .map(|p| p.to_string_lossy().into_owned())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -209,7 +209,7 @@ fn session_dto(item: &SessionSummary, snap: Option<&Snapshot>) -> Value {
     json!({"key":catalog::key(item),"provider":item.provider,"sessionId":item.session_id,"title":item.title,"cwd":item.cwd.to_string_lossy(),
         "createdAt":item.created_at,"updatedAt":item.updated_at,"messageCount":item.message_count,"model":item.model,"source":item.source.to_string_lossy(),
         "inT3":in_t3,"importable":catalog::selectable(snap,item),"blocked":blocked,"providerOff":catalog::provider_disabled(snap,item.provider),
-        "placement":{"root":t3db::home::plain(&p.workspace_root).to_string_lossy(),"worktreePath":p.worktree_path.as_ref().map(|p| t3db::home::plain(p).to_string_lossy().into_owned()),"branch":p.branch,"worktreeMissing":p.worktree_missing}})
+        "placement":{"root":p.workspace_root.to_string_lossy(),"worktreePath":p.worktree_path.as_ref().map(|p| p.to_string_lossy()),"branch":p.branch,"worktreeMissing":p.worktree_missing}})
 }
 fn validate_reveal<'a>(
     sources: impl Iterator<Item = &'a SessionSummary>,
@@ -265,7 +265,7 @@ async fn scan(state: State<'_, SharedState>) -> Result<Value, Error> {
         let (home, snapshot, error) = match detected { Ok((h,snap)) => (Some(h),Some(snap),None), Err(e) => (None,None,Some(format!("{e:#}"))) };
         let snap = snapshot.as_ref();
         let rows: Vec<_> = sessions.iter().map(|item| session_dto(item, snap)).collect();
-        let result = json!({"home":dirs::home_dir().map(|p| p.to_string_lossy().into_owned()),"t3":{"found":home.is_some(),"base":home.as_ref().map(|h| shown(&h.base)),"error":error,
+        let result = json!({"home":dirs::home_dir().map(|p| p.to_string_lossy().into_owned()),"t3":{"found":home.is_some(),"base":home.as_ref().map(|h| h.base.to_string_lossy()),"error":error,
             "projects":snap.map(|s| s.projects.iter().map(|p| p.workspace_root.to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default(),
             "disabledProviders":snap.map(|s| { let mut p = s.disabled_providers.iter().copied().collect::<Vec<_>>(); p.sort(); p }).unwrap_or_default()},
             "sessions":rows,"pendingRestart":s.restart.lock().unwrap_or_else(|e| e.into_inner()).names()});
@@ -316,15 +316,11 @@ async fn restart_t3(state: State<'_, SharedState>) -> Result<Value, Error> {
         Ok(json!({"restarted":restarted,"pendingRestart":s.restart.lock().unwrap_or_else(|e| e.into_inner()).names()}))
     })).await
 }
-// A path as plain text for the window: no \\?\ prefix.
-fn shown(path: &Path) -> String {
-    t3db::home::plain(path).to_string_lossy().into_owned()
-}
 fn describe(p: t3db::Progress) -> String {
     match p {
         t3db::Progress::Guard => "Checking the T3 database".into(),
         t3db::Progress::Backup => "Backing up the T3 database".into(),
-        t3db::Progress::CreatingProject(root) => format!("Creating project {}", shown(&root)),
+        t3db::Progress::CreatingProject(root) => format!("Creating project {}", root.display()),
         t3db::Progress::Writing { done, total } => format!("Writing threads {done}/{total}"),
         t3db::Progress::Verifying => "Verifying what was written".into(),
     }
@@ -357,7 +353,7 @@ async fn import_sessions(
         })();
         let restarted = restart(&s);
         match result {
-            Ok(report) => Ok(json!({"imported":report.imported,"skipped":report.skipped,"projectsCreated":report.projects_created.iter().map(|p| shown(p)).collect::<Vec<_>>(),"backup":report.backup.as_ref().map(|p| shown(p)),"warnings":report.warnings,"restarted":restarted})),
+            Ok(report) => Ok(json!({"imported":report.imported,"skipped":report.skipped,"projectsCreated":report.projects_created.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),"backup":report.backup.as_ref().map(|p| p.to_string_lossy()),"warnings":report.warnings,"restarted":restarted})),
             Err(mut error) => { error.restarted = Some(restarted); Err(error) }
         }
     })).await.map_err(|mut error| {
@@ -616,29 +612,6 @@ mod tests {
         assert_eq!(value["backup"], "/backup");
         assert_eq!(value["projectsCreated"], json!(["/project"]));
     }
-    #[cfg(windows)]
-    #[test]
-    fn progress_text_has_no_verbatim_prefix() {
-        let text = describe(t3db::Progress::CreatingProject(
-            r"\\?\C:\Users\A B\proj".into(),
-        ));
-        assert_eq!(text, r"Creating project C:\Users\A B\proj");
-    }
-    #[cfg(windows)]
-    #[test]
-    fn import_error_paths_have_no_verbatim_prefix() {
-        let error: Error = anyhow::Error::new(t3db::writer::ImportFailure {
-            message: "failed".into(),
-            backup: Some(r"\\?\C:\Users\A B\.t3\userdata\x.bak".into()),
-            projects_created: vec![r"\\?\C:\Users\A B\proj".into()],
-        })
-        .into();
-        assert_eq!(
-            error.backup.as_deref(),
-            Some(r"C:\Users\A B\.t3\userdata\x.bak")
-        );
-        assert_eq!(error.projects_created, vec![r"C:\Users\A B\proj"]);
-    }
     fn sample() -> SessionSummary {
         SessionSummary {
             provider: crate::model::Provider::Claude,
@@ -688,7 +661,12 @@ mod tests {
         let expected = t3db::home::plain(&dir.path().canonicalize().unwrap());
         assert_eq!(row["placement"]["root"], &*expected.to_string_lossy());
         #[cfg(windows)]
-        assert!(!row["placement"]["root"].as_str().unwrap().starts_with(r"\\?\"));
+        assert!(
+            !row["placement"]["root"]
+                .as_str()
+                .unwrap()
+                .starts_with(r"\\?\")
+        );
     }
     #[cfg(unix)]
     #[test]

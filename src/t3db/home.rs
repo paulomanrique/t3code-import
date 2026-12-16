@@ -19,7 +19,7 @@ impl T3Home {
             base.join("userdata/statev2.sqlite").display()
         );
         Ok(Self {
-            base: base.canonicalize()?,
+            base: plain(&base.canonicalize()?),
         })
     }
 
@@ -38,7 +38,7 @@ impl T3Home {
     /// running T3 no longer reads.
     pub fn cli(&self) -> Option<PathBuf> {
         let launcher = if cfg!(windows) { "t3.cmd" } else { "t3" };
-        let local = plain(&self.base).join("bin").join(launcher);
+        let local = self.base.join("bin").join(launcher);
         if executable(&local) {
             return Some(local);
         }
@@ -83,7 +83,9 @@ fn executable(path: &Path) -> bool {
     }
 }
 
-/// `canonicalize` returns `\\?\` paths on Windows; T3 and the window both expect the ordinary form.
+/// `canonicalize` returns `\\?\` paths on Windows; T3, the window and the CLI
+/// all expect the ordinary form. Applied once where paths are canonicalized
+/// (`T3Home::detect`, `resolve_placement`), so callers get plain paths.
 pub fn plain(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -93,7 +95,11 @@ pub fn plain(path: &Path) -> PathBuf {
             }
             if let Some(rest) = text.strip_prefix(r"\\?\") {
                 let b = rest.as_bytes();
-                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\') {
+                if b.len() >= 2
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && (b.len() == 2 || b[2] == b'\\')
+                {
                     return PathBuf::from(rest);
                 }
             }
@@ -161,10 +167,19 @@ mod tests {
     #[test]
     fn plain_drops_the_verbatim_prefix() {
         let plain_str = |s: &str| plain(Path::new(s));
-        assert_eq!(plain_str(r"\\?\C:\Users\A B\.t3"), PathBuf::from(r"C:\Users\A B\.t3"));
-        assert_eq!(plain_str(r"\\?\UNC\server\share\x"), PathBuf::from(r"\\server\share\x"));
+        assert_eq!(
+            plain_str(r"\\?\C:\Users\A B\.t3"),
+            PathBuf::from(r"C:\Users\A B\.t3")
+        );
+        assert_eq!(
+            plain_str(r"\\?\UNC\server\share\x"),
+            PathBuf::from(r"\\server\share\x")
+        );
         assert_eq!(plain_str(r"C:\x"), PathBuf::from(r"C:\x"));
-        assert_eq!(plain_str(r"\\?\Volume{0}\x"), PathBuf::from(r"\\?\Volume{0}\x"));
+        assert_eq!(
+            plain_str(r"\\?\Volume{0}\x"),
+            PathBuf::from(r"\\?\Volume{0}\x")
+        );
     }
 
     #[cfg(not(windows))]
@@ -176,7 +191,11 @@ mod tests {
     #[test]
     fn cli_finds_the_launcher_in_the_home_bin_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(dir.path().join("userdata")).unwrap();
+        std::fs::write(dir.path().join("userdata/statev2.sqlite"), "").unwrap();
+        let home = T3Home::detect(Some(dir.path().into())).unwrap();
+        let base = plain(&dir.path().canonicalize().unwrap());
+        assert_eq!(home.base, base);
         std::fs::create_dir(base.join("bin")).unwrap();
         let name = if cfg!(windows) { "t3.cmd" } else { "t3" };
         let launcher = base.join("bin").join(name);
@@ -186,8 +205,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let found = T3Home { base: base.clone() }.cli().unwrap();
-        assert_eq!(found, plain(&base).join("bin").join(name));
+        let found = home.cli().unwrap();
+        assert_eq!(found, base.join("bin").join(name));
         #[cfg(windows)]
         assert!(!found.to_string_lossy().starts_with(r"\\?\"));
     }
