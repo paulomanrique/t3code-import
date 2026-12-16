@@ -829,6 +829,21 @@ fn required_nullable_and_unknown_nested_keys() {
 }
 
 #[test]
+fn runtime_inode_forms() -> anyhow::Result<()> {
+    for inode in [r#""123""#, "123", "null"] {
+        let runtime = format!(
+            r#"{{"cwd":"/w","importedTranscripts":[{{"provider":"codex","providerInstanceId":"codex","providerSessionId":"s","filePath":"/f","size":1,"mtimeMs":1,"device":0,"inode":{inode},"birthtimeMs":1}}]}}"#
+        );
+        guard::validate_written("runtime", &runtime)?;
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<payload::Runtime>(&runtime)?)?,
+            runtime
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn readonly_contract_diagnostics() -> anyhow::Result<()> {
     let _closed = ClosedInventory::new();
     let Some(base) = dirs::home_dir()

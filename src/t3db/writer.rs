@@ -964,10 +964,10 @@ fn source_identity(r: &ImportRequest) -> anyhow::Result<Value> {
     #[cfg(unix)]
     let (device, inode) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), Some(meta.ino()))
+        (meta.dev(), Some(meta.ino().to_string()))
     };
     #[cfg(not(unix))]
-    let (device, inode): (u64, Option<u64>) = (0, None);
+    let (device, inode): (u64, Option<String>) = (0, None);
     Ok(
         json!({"provider":s.provider.driver(),"providerInstanceId":r.provider_instance_id,"providerSessionId":s.session_id,"filePath":s.source,"size":meta.len(),"mtimeMs":millis(meta.modified()),"device":device,"inode":inode,"birthtimeMs":millis(meta.created())}),
     )

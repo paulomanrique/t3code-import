@@ -989,8 +989,16 @@ pub struct ImportSource {
     pub size: u64,
     pub mtime_ms: Null<serde_json::Number>,
     pub device: serde_json::Number,
-    pub inode: Null<serde_json::Number>,
+    pub inode: Null<FileId>,
     pub birthtime_ms: Null<serde_json::Number>,
+}
+
+/// T3 writes the file id as a decimal string; older records stored a number.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileId {
+    Text(String),
+    Number(serde_json::Number),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
