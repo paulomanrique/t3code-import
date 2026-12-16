@@ -858,6 +858,29 @@ fn runtime_inode_forms() -> anyhow::Result<()> {
 }
 
 #[test]
+fn imported_source_writes_inode_as_t3_does() -> anyhow::Result<()> {
+    let _closed = ClosedInventory::new();
+    let (_dir, home) = fixture_database()?;
+    let req = request(&home, Provider::Grok, "inode-form")?;
+    import(&home, vec![req], &ImportOptions::default(), &mut |_| {})?;
+    let db = Connection::open(home.db_path())?;
+    let raw: String = db.query_row(
+        "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id=?",
+        [thread_id_for("grok", "inode-form")],
+        |r| r.get(0),
+    )?;
+    let inode = &serde_json::from_str::<Value>(&raw)?["importedTranscripts"][0]["inode"];
+    #[cfg(unix)]
+    assert!(
+        inode.as_str().is_some_and(|s| s.parse::<u64>().is_ok()),
+        "{inode}"
+    );
+    #[cfg(not(unix))]
+    assert!(inode.is_null(), "{inode}");
+    Ok(())
+}
+
+#[test]
 fn readonly_contract_diagnostics() -> anyhow::Result<()> {
     let _closed = ClosedInventory::new();
     let Some(base) = dirs::home_dir()
