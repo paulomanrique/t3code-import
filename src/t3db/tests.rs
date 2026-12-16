@@ -27,26 +27,24 @@ fn database_copy() -> anyhow::Result<Option<(tempfile::TempDir, T3Home)>> {
 // The fixture uses the exact guarded DDL, with only the read-only project catalog
 // added separately (T3's project projection is outside the guarded thread schema).
 fn fixture_database() -> anyhow::Result<(tempfile::TempDir, T3Home)> {
+    fixture_database_with_item_counts(false)
+}
+
+fn fixture_database_with_item_counts(
+    has_item_counts: bool,
+) -> anyhow::Result<(tempfile::TempDir, T3Home)> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("userdata"))?;
     let home = T3Home {
         base: dir.path().canonicalize()?,
     };
     let db = Connection::open(home.db_path())?;
-    let known: toml::Value = toml::from_str(include_str!("../../known_schemas.toml"))?;
-    let objects = known["objects"].as_array().unwrap();
-    for kind in ["table", "index"] {
-        for object in objects {
-            let sql = object["sql"].as_str().unwrap();
-            if object["type"].as_str() == Some(kind) && !sql.is_empty() {
-                db.execute_batch(sql)?;
+    let objects = guard::schema_objects(has_item_counts)?;
+    for kind in ["table", "index", "trigger"] {
+        for object in objects.values() {
+            if object.kind == kind && !object.sql.is_empty() {
+                db.execute_batch(&object.sql)?;
             }
-        }
-    }
-    // Triggers last: T3 0.1.6's keep the FTS5 search table (created above) in sync.
-    for object in objects {
-        if object["type"].as_str() == Some("trigger") {
-            db.execute_batch(object["sql"].as_str().unwrap())?;
         }
     }
     db.execute_batch("CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace_root TEXT NOT NULL,deleted_at TEXT);
@@ -1053,7 +1051,14 @@ fn t3_0_1_6_payload_fields_are_accepted_exactly_as_observed() -> anyhow::Result<
 #[test]
 fn import_populates_message_search_through_triggers() -> anyhow::Result<()> {
     let _closed = ClosedInventory::new();
-    let (_dir, home) = fixture_database()?;
+    for has_item_counts in [false, true] {
+        verify_message_search(has_item_counts)?;
+    }
+    Ok(())
+}
+
+fn verify_message_search(has_item_counts: bool) -> anyhow::Result<()> {
+    let (_dir, home) = fixture_database_with_item_counts(has_item_counts)?;
     let db = Connection::open(home.db_path())?;
     let messages: i64 = db.query_row(
         "SELECT count(*) FROM orchestration_v2_projection_messages WHERE role IN ('user','assistant')",
@@ -1095,5 +1100,33 @@ fn import_populates_message_search_through_triggers() -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(hit, 1);
+    #[cfg(unix)]
+    {
+        let inode_type: String = db.query_row(
+            "SELECT json_type(runtime_payload_json, '$.importedTranscripts[0].inode')
+             FROM provider_session_runtime WHERE provider_name='codex'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(inode_type, if has_item_counts { "text" } else { "integer" });
+    }
+    if has_item_counts {
+        let (runless_count, thread_count, nonzero_inline_items): (i64, i64, i64) = db.query_row(
+            "SELECT
+                (SELECT sum(item_count) FROM orchestration_v2_projection_turn_item_counts WHERE run_key=''),
+                (SELECT sum(item_count) FROM orchestration_v2_projection_thread_item_counts),
+                (SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE inline_work_output<>0)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(
+            (runless_count, thread_count, nonzero_inline_items),
+            (messages, messages, 0)
+        );
+        db.execute_batch("DROP TRIGGER orchestration_v2_thread_item_counts_count_insert")?;
+        let report = check(&home)?;
+        assert!(report.findings.iter().any(|finding| finding.location
+            == "sqlite_master.orchestration_v2_thread_item_counts_count_insert"));
+    }
     Ok(())
 }

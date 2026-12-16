@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use sysinfo::{Pid, System};
 
 const GITHUB_REPO: &str = "paulomanrique/t3code-import";
-pub(super) const TABLES: [&str; 9] = [
+const TABLES: [&str; 11] = [
     "orchestration_events",
     "orchestration_v2_projection_threads",
     "orchestration_v2_projection_messages",
@@ -19,6 +19,8 @@ pub(super) const TABLES: [&str; 9] = [
     // Written to by T3's triggers on projection_messages during an import. Its
     // FTS5 shadow tables are internal to the module and stay unguarded.
     "orchestration_v2_message_search",
+    "orchestration_v2_projection_turn_item_counts",
+    "orchestration_v2_projection_thread_item_counts",
 ];
 pub(super) fn readonly(home: &T3Home) -> anyhow::Result<Connection> {
     Connection::open_with_flags(home.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -59,14 +61,51 @@ pub fn check(home: &T3Home) -> anyhow::Result<GuardReport> {
 #[derive(Deserialize)]
 struct Known {
     objects: Vec<SchemaObject>,
+    #[serde(default)]
+    removed: Vec<String>,
 }
 #[derive(Deserialize)]
-struct SchemaObject {
-    name: String,
+pub(super) struct SchemaObject {
+    pub(super) name: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub(super) kind: String,
     tbl_name: String,
-    sql: String,
+    pub(super) sql: String,
+}
+
+const TURN_ITEM_COUNTS: &str = "orchestration_v2_projection_turn_item_counts";
+const RUNS: &str = "orchestration_v2_projection_runs";
+
+pub(super) fn has_item_counts(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=? AND type='table')",
+        [TURN_ITEM_COUNTS],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn schema_objects(
+    has_item_counts: bool,
+) -> anyhow::Result<BTreeMap<String, SchemaObject>> {
+    let base: Known = toml::from_str(include_str!("../../known_schemas.toml"))?;
+    let mut objects: BTreeMap<_, _> = base
+        .objects
+        .into_iter()
+        .map(|object| (object.name.clone(), object))
+        .collect();
+    if has_item_counts {
+        let newer: Known = toml::from_str(include_str!("../../known_schema_0_1_17.toml"))?;
+        for name in newer.removed {
+            objects.remove(&name);
+        }
+        objects.extend(
+            newer
+                .objects
+                .into_iter()
+                .map(|object| (object.name.clone(), object)),
+        );
+    }
+    Ok(objects)
 }
 
 /// Ignore SQL layout and keyword case, preserving quoted identifiers and literals.
@@ -371,15 +410,9 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
         t3_running: running(home)?,
         ..Default::default()
     };
-    let known: Known = toml::from_str(include_str!("../../known_schemas.toml"))?;
-    let expected: BTreeMap<_, _> = known
-        .objects
-        .into_iter()
-        .map(|o| (o.name, (o.kind, o.tbl_name, normalized(&o.sql))))
-        .collect();
     let mut stmt =
         db.prepare("SELECT name,type,tbl_name,coalesce(sql,'') FROM sqlite_master ORDER BY name")?;
-    let actual: BTreeMap<_, _> = stmt
+    let objects = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -390,9 +423,18 @@ pub(super) fn check_connection(home: &T3Home, db: &Connection) -> anyhow::Result
                 ),
             ))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_item_counts = has_item_counts(db)?;
+    let expected: BTreeMap<_, _> = schema_objects(has_item_counts)?
         .into_iter()
-        .filter(|(_, (_, table, _))| TABLES.contains(&table.as_str()))
+        .map(|(name, o)| (name, (o.kind, o.tbl_name, normalized(&o.sql))))
+        .collect();
+    let actual: BTreeMap<_, _> = objects
+        .into_iter()
+        // The new count triggers read runs, but the importer never writes them.
+        .filter(|(name, (_, table, _))| {
+            TABLES.contains(&table.as_str()) || (has_item_counts && name == RUNS)
+        })
         .collect();
     for name in expected
         .keys()
