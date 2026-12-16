@@ -55,6 +55,18 @@ pub struct Lineage {
     pub parent_thread_id: Null<String>,
     pub relationship_to_parent: Null<Relationship>,
     pub root_thread_id: String,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub side_chat: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_step: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +174,19 @@ pub struct PrStack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrWatchBaseline {
+    All,
+    Checks,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrWatchEnd {
+    Merged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrWatch {
     pub started_at: IsoDate,
@@ -178,6 +203,62 @@ pub struct PrWatch {
     pub remark_ids: Vec<String>,
     pub conflicting: bool,
     pub wakes: u64,
+    // T3 0.1.6-nightly.20261030: only `[]` and `null` observed so far; typed like
+    // their siblings (`failedChecks`, `startedAt`).
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owed_checks: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checks_awaited_since: Option<Null<IsoDate>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub awaiting_approval: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_announced: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rebase_required: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_queue_removal_id: Option<Null<String>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub awaiting_baseline: Option<PrWatchBaseline>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checks_pending: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub until: Option<PrWatchEnd>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +278,13 @@ pub struct PrLink {
         skip_serializing_if = "Option::is_none"
     )]
     pub watch: Option<PrWatch>,
+    /// The last watch, kept once it ends.
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ended_watch: Option<PrWatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +344,43 @@ pub enum ThreadFork {
         )]
         provider_turn_id: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkAccess {
+    ReadOnly,
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkOrigin {
+    pub session_id: String,
+    pub label: String,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub access: Option<LinkAccess>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub adopted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkedThread {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +497,73 @@ pub struct Thread {
     )]
     pub rollback_failure: Option<Null<RequestFailure>>,
     pub deleted_at: Null<IsoDate>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_share: Option<Null<Never>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opens: Option<Opens>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_order_at: Option<Null<IsoDate>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_snooze_wake_at: Option<Null<IsoDate>>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title_renamed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub link_origin: Option<LinkOrigin>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegated_from: Option<LinkedThread>,
+}
+
+/// Uninhabited: a field typed with it only accepts what `Null` allows (null).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Never {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPick {
+    pub query: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Opens {
+    pub opened_at: u64,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scored_at: Option<u64>,
+    pub score: serde_json::Number,
+    pub picks: Vec<OpenPick>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,7 +614,73 @@ pub struct BackgroundTask {
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub awaited: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_task_id: Option<String>,
     pub kind: String,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub item_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_item_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub run_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub needs_user_action: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub needs_user_action_at: Option<IsoDate>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_instance_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub child_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +819,19 @@ pub struct NativeMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub item_identity_version: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claude_attachment_budget: Option<AttachmentBudget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachmentBudget {
+    pub bytes_used: u64,
+    pub pages_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,6 +984,12 @@ pub struct Message {
         skip_serializing_if = "Option::is_none"
     )]
     pub sender_thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub linked_sender: Option<LinkedThread>,
     pub id: String,
     pub thread_id: String,
     pub run_id: Null<String>,
@@ -735,6 +1012,12 @@ pub struct Message {
         skip_serializing_if = "Option::is_none"
     )]
     pub delegated_completion: Option<DelegatedCompletion>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_script: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -795,6 +1078,12 @@ pub struct UserItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub sender_thread_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub linked_sender: Option<LinkedThread>,
     pub input_intent: InputIntent,
     pub text: String,
     #[serde(
@@ -804,6 +1093,20 @@ pub struct UserItem {
     )]
     pub context: Option<Context>,
     pub attachments: Vec<Attachment>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_script: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -858,6 +1161,12 @@ pub struct AssistantItem {
     )]
     pub attachments: Option<Vec<Attachment>>,
     pub streaming: bool,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub phase: Option<MessagePhase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -888,6 +1197,13 @@ pub struct Metadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Inode {
+    String(String),
+    Number(serde_json::Number),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportSource {
     pub provider: ImportProvider,
@@ -897,7 +1213,7 @@ pub struct ImportSource {
     pub size: u64,
     pub mtime_ms: Null<serde_json::Number>,
     pub device: serde_json::Number,
-    pub inode: Null<serde_json::Number>,
+    pub inode: Null<Inode>,
     pub birthtime_ms: Null<serde_json::Number>,
 }
 

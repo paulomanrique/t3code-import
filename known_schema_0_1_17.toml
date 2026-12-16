@@ -1,0 +1,222 @@
+# Schema changes captured from T3 0.1.17-nightly.20261215.6253.
+
+removed = [
+  "idx_orch_events_correlation_id",
+  "orchestration_v2_projection_turn_items_provider_turn_idx",
+]
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_message_search_insert"
+tbl_name = "orchestration_v2_projection_messages"
+sql = "CREATE TRIGGER orchestration_v2_message_search_insert\n      AFTER INSERT ON orchestration_v2_projection_messages\n      WHEN \n  \n  new.streaming = 0\n  AND json_valid(new.payload_json)\n  AND (\n    new.role = 'assistant'\n    OR (\n      new.role = 'user'\n      AND COALESCE(json_extract(new.payload_json, '$.createdBy'), 'user') = 'user'\n    )\n  )\n  AND NOT EXISTS (\n    SELECT 1 FROM orchestration_v2_projection_threads AS excluded_threads\n    WHERE excluded_threads.thread_id = new.thread_id\n      AND (\n  excluded_threads.deleted_at IS NOT NULL\n  OR excluded_threads.archived_at IS NOT NULL\n  OR (\n    json_valid(excluded_threads.payload_json) IS 1\n    AND (\n      json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n  )\n\n  AND \n  CASE\n    WHEN NOT json_valid(new.payload_json) THEN NULL\n    WHEN substr(json_extract(new.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE\n      THEN ltrim(substr(json_extract(new.payload_json, '$.text'), 12), '\t\n\u000b\f\r                  　﻿')\n    ELSE json_extract(new.payload_json, '$.text')\n  END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'\n\n\n      BEGIN\n        INSERT INTO orchestration_v2_message_search (rowid, text)\n        SELECT new.rowid, replace(replace(COALESCE(new.search_text, json_extract(new.payload_json, '$.text')), '’', ''''), '‘', '''')\n        WHERE json_extract(new.payload_json, '$.text') IS NOT NULL;\n      END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_message_search_thread_exclude"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE TRIGGER orchestration_v2_message_search_thread_exclude\n      AFTER UPDATE ON orchestration_v2_projection_threads\n      WHEN NOT (\n  old.deleted_at IS NOT NULL\n  OR old.archived_at IS NOT NULL\n  OR (\n    json_valid(old.payload_json) IS 1\n    AND (\n      json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n        AND (\n  new.deleted_at IS NOT NULL\n  OR new.archived_at IS NOT NULL\n  OR (\n    json_valid(new.payload_json) IS 1\n    AND (\n      json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n      BEGIN\n        DELETE FROM orchestration_v2_message_search\n        WHERE rowid IN (\n          SELECT messages.rowid\n          FROM orchestration_v2_projection_messages AS messages\n          WHERE messages.thread_id = new.thread_id\n            AND messages.streaming = 0\n        );\n      END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_message_search_thread_include"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE TRIGGER orchestration_v2_message_search_thread_include\n      AFTER UPDATE ON orchestration_v2_projection_threads\n      WHEN (\n  old.deleted_at IS NOT NULL\n  OR old.archived_at IS NOT NULL\n  OR (\n    json_valid(old.payload_json) IS 1\n    AND (\n      json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n        AND NOT (\n  new.deleted_at IS NOT NULL\n  OR new.archived_at IS NOT NULL\n  OR (\n    json_valid(new.payload_json) IS 1\n    AND (\n      json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n      BEGIN\n        DELETE FROM orchestration_v2_message_search\n        WHERE rowid IN (\n          SELECT messages.rowid\n          FROM orchestration_v2_projection_messages AS messages\n          WHERE messages.thread_id = new.thread_id\n            AND messages.streaming = 0\n        );\n        INSERT INTO orchestration_v2_message_search (rowid, text)\n        SELECT messages.rowid, replace(replace(COALESCE(messages.search_text, json_extract(messages.payload_json, '$.text')), '’', ''''), '‘', '''')\n        FROM orchestration_v2_projection_messages AS messages\n        WHERE messages.thread_id = new.thread_id\n          AND \n  \n  messages.streaming = 0\n  AND json_valid(messages.payload_json)\n  AND (\n    messages.role = 'assistant'\n    OR (\n      messages.role = 'user'\n      AND COALESCE(json_extract(messages.payload_json, '$.createdBy'), 'user') = 'user'\n    )\n  )\n  AND NOT EXISTS (\n    SELECT 1 FROM orchestration_v2_projection_threads AS excluded_threads\n    WHERE excluded_threads.thread_id = messages.thread_id\n      AND (\n  excluded_threads.deleted_at IS NOT NULL\n  OR excluded_threads.archived_at IS NOT NULL\n  OR (\n    json_valid(excluded_threads.payload_json) IS 1\n    AND (\n      json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n  )\n\n  AND \n  CASE\n    WHEN NOT json_valid(messages.payload_json) THEN NULL\n    WHEN substr(json_extract(messages.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE\n      THEN ltrim(substr(json_extract(messages.payload_json, '$.text'), 12), '\t\n\u000b\f\r                  　﻿')\n    ELSE json_extract(messages.payload_json, '$.text')\n  END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'\n\n\n          AND json_extract(messages.payload_json, '$.text') IS NOT NULL;\n      END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_message_search_update"
+tbl_name = "orchestration_v2_projection_messages"
+sql = "CREATE TRIGGER orchestration_v2_message_search_update\n      AFTER UPDATE ON orchestration_v2_projection_messages\n      WHEN (old.streaming = 0 OR new.streaming = 0)\n        AND (\n          old.streaming IS NOT new.streaming\n          OR old.role IS NOT new.role\n          OR NOT (json_valid(old.payload_json) AND json_valid(new.payload_json))\n          OR replace(replace(COALESCE(old.search_text, json_extract(old.payload_json, '$.text')), '’', ''''), '‘', '''') IS NOT replace(replace(COALESCE(new.search_text, json_extract(new.payload_json, '$.text')), '’', ''''), '‘', '''')\n          OR json_extract(old.payload_json, '$.createdBy')\n            IS NOT json_extract(new.payload_json, '$.createdBy')\n        )\n      BEGIN\n        DELETE FROM orchestration_v2_message_search WHERE rowid = old.rowid AND old.streaming = 0;\n        INSERT INTO orchestration_v2_message_search (rowid, text)\n        SELECT new.rowid, replace(replace(COALESCE(new.search_text, json_extract(new.payload_json, '$.text')), '’', ''''), '‘', '''')\n        WHERE \n  \n  new.streaming = 0\n  AND json_valid(new.payload_json)\n  AND (\n    new.role = 'assistant'\n    OR (\n      new.role = 'user'\n      AND COALESCE(json_extract(new.payload_json, '$.createdBy'), 'user') = 'user'\n    )\n  )\n  AND NOT EXISTS (\n    SELECT 1 FROM orchestration_v2_projection_threads AS excluded_threads\n    WHERE excluded_threads.thread_id = new.thread_id\n      AND (\n  excluded_threads.deleted_at IS NOT NULL\n  OR excluded_threads.archived_at IS NOT NULL\n  OR (\n    json_valid(excluded_threads.payload_json) IS 1\n    AND (\n      json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'\n      OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1\n      OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1\n      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'\n      OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'\n    )\n  )\n)\n  )\n\n  AND \n  CASE\n    WHEN NOT json_valid(new.payload_json) THEN NULL\n    WHEN substr(json_extract(new.payload_json, '$.text'), 1, 11) = 'Ultrathink:' COLLATE NOCASE\n      THEN ltrim(substr(json_extract(new.payload_json, '$.text'), 12), '\t\n\u000b\f\r                  　﻿')\n    ELSE json_extract(new.payload_json, '$.text')\n  END COLLATE BINARY <> '[User attached one or more files without additional text. Respond using the conversation context and the attached files.]'\n\n\n          AND json_extract(new.payload_json, '$.text') IS NOT NULL;\n      END"
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_messages"
+tbl_name = "orchestration_v2_projection_messages"
+sql = "CREATE TABLE orchestration_v2_projection_messages (\n      message_id TEXT PRIMARY KEY,\n      thread_id TEXT NOT NULL,\n      run_id TEXT,\n      node_id TEXT,\n      role TEXT NOT NULL,\n      streaming INTEGER NOT NULL,\n      created_at TEXT NOT NULL,\n      updated_at TEXT NOT NULL,\n      payload_json TEXT NOT NULL\n    , search_text TEXT)"
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_messages_deferred_command_idx"
+tbl_name = "orchestration_v2_projection_messages"
+sql = "CREATE INDEX orchestration_v2_projection_messages_deferred_command_idx\n    ON orchestration_v2_projection_messages(thread_id, created_at, message_id)\n    WHERE role = 'user' AND trim(json_extract(payload_json, '$.text'), ' \t\n\r\u000b\f                 　﻿') GLOB '/*'\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_messages_delegated_task_idx"
+tbl_name = "orchestration_v2_projection_messages"
+sql = "CREATE INDEX orchestration_v2_projection_messages_delegated_task_idx\n    ON orchestration_v2_projection_messages(thread_id, created_at, message_id)\n    WHERE role = 'user' AND json_valid(payload_json) AND (\n  json_extract(payload_json, '$.notification.source.kind') = 'monitor'\n  OR json_extract(payload_json, '$.delegatedCompletion') IS NOT NULL\n)\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_provider_threads_pending_tasks_idx"
+tbl_name = "orchestration_v2_projection_provider_threads"
+sql = "CREATE INDEX orchestration_v2_projection_provider_threads_pending_tasks_idx\n    ON orchestration_v2_projection_provider_threads(thread_id)\n    WHERE CASE WHEN json_valid(payload_json)\n      THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0\n      ELSE 0 END\n  "
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_threads"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE TABLE orchestration_v2_projection_threads (\n      thread_id TEXT PRIMARY KEY,\n      project_id TEXT NOT NULL,\n      title TEXT NOT NULL,\n      default_provider TEXT NOT NULL,\n      runtime_mode TEXT NOT NULL,\n      interaction_mode TEXT NOT NULL,\n      active_provider_thread_id TEXT,\n      created_at TEXT NOT NULL,\n      updated_at TEXT NOT NULL,\n      archived_at TEXT,\n      deleted_at TEXT,\n      payload_json TEXT NOT NULL\n    , provider_instance_id TEXT, fork_run_ids_json TEXT)"
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_active_shell_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_active_shell_idx\n    ON orchestration_v2_projection_threads(\n      updated_at,\n      thread_id,\n      project_id,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.environmentId') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.threadId') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.title') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinOrderKey') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END,\n      CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END\n    )\n    WHERE deleted_at IS NULL AND archived_at IS NULL\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_issues_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_issues_idx\n    ON orchestration_v2_projection_threads(updated_at DESC, thread_id ASC)\n    WHERE deleted_at IS NULL\n      AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.issues[0]') END) IS NOT NULL\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_limit_recovery_wake_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_limit_recovery_wake_idx\n    ON orchestration_v2_projection_threads(\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.resetAt') END,\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END\n    )\n    WHERE deleted_at IS NULL\n      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_pending_handoff_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_pending_handoff_idx\n    ON orchestration_v2_projection_threads(updated_at, thread_id)\n    WHERE deleted_at IS NULL AND archived_at IS NULL\n      AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff.state') END)\n        IN ('pending', 'departing')\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_pull_requests_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_pull_requests_idx\n    ON orchestration_v2_projection_threads(updated_at, thread_id, archived_at)\n    WHERE deleted_at IS NULL\n      AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_root_thread_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_root_thread_idx\n    ON orchestration_v2_projection_threads(\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END\n    )\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_subagent_result_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_subagent_result_idx\n    ON orchestration_v2_projection_threads(\n      thread_id, json_extract(payload_json, '$.lineage.parentThreadId')\n    )\n    WHERE CASE WHEN json_valid(payload_json) THEN\n      json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'\n      AND json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL\n      AND json_extract(payload_json, '$.forkedFrom.type') = 'node'\n      ELSE 0 END\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_worktree_lookup_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_worktree_lookup_idx\n    ON orchestration_v2_projection_threads(\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END,\n      project_id,\n      thread_id,\n      archived_at\n    )\n    WHERE deleted_at IS NULL\n      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_worktree_path_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_worktree_path_idx\n    ON orchestration_v2_projection_threads(\n      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END\n    )\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_threads_worktree_path_key_idx"
+tbl_name = "orchestration_v2_projection_threads"
+sql = "CREATE INDEX orchestration_v2_projection_threads_worktree_path_key_idx\n    ON orchestration_v2_projection_threads(\n      CASE WHEN json_valid(payload_json)\n        THEN lower(rtrim(replace(trim(json_extract(payload_json, '$.worktreePath')), '\\', '/'), '/'))\n      END\n    )\n  "
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_turn_item_counts"
+tbl_name = "orchestration_v2_projection_turn_item_counts"
+sql = "CREATE TABLE orchestration_v2_projection_turn_item_counts (\n      thread_id TEXT NOT NULL,\n      run_key TEXT NOT NULL,\n      item_count INTEGER NOT NULL,\n      PRIMARY KEY (thread_id, run_key)\n    ) WITHOUT ROWID\n  "
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_turn_items"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE TABLE orchestration_v2_projection_turn_items (\n      turn_item_id TEXT PRIMARY KEY,\n      thread_id TEXT NOT NULL,\n      run_id TEXT,\n      node_id TEXT,\n      provider_thread_id TEXT,\n      provider_turn_id TEXT,\n      parent_item_id TEXT,\n      ordinal INTEGER NOT NULL,\n      type TEXT NOT NULL,\n      status TEXT NOT NULL,\n      updated_at TEXT NOT NULL,\n      payload_json TEXT NOT NULL\n    , inline_work_output INTEGER NOT NULL DEFAULT 0)"
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_conversation_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_conversation_idx\n    ON orchestration_v2_projection_turn_items(thread_id, ordinal, type, run_id)\n    WHERE type NOT IN (\n      'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'\n    )\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_fold_run_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_fold_run_idx\n    ON orchestration_v2_projection_turn_items(\n      run_id, ordinal, turn_item_id, thread_id, type, status, node_id, parent_item_id,\n      inline_work_output,\n      CASE WHEN type = 'dynamic_tool' AND json_valid(payload_json) THEN json_extract(payload_json, '$.toolName') END,\n      CASE WHEN type = 'command_execution' AND json_valid(payload_json) THEN json_extract(payload_json, '$.input') = 'Preparing workspace' END\n    )\n    WHERE inline_work_output >= 0\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_message_ordinal_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_message_ordinal_idx\n    ON orchestration_v2_projection_turn_items(\n      thread_id, json_extract(payload_json, '$.messageId'), ordinal\n    )\n    WHERE type IN ('user_message', 'assistant_message') AND json_valid(payload_json)\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_queued_input_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_queued_input_idx\n    ON orchestration_v2_projection_turn_items(run_id)\n    WHERE type = 'user_message'\n      AND json_valid(payload_json)\n      AND json_extract(payload_json, '$.inputIntent') = 'queued_turn'\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_usage_limit_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_usage_limit_idx\n    ON orchestration_v2_projection_turn_items(thread_id)\n    WHERE type = 'error' AND status = 'failed'\n      AND CASE WHEN json_valid(payload_json) THEN\n        json_extract(payload_json, '$.failure.class') = 'usage_limit'\n        ELSE 0 END\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_window_ordinal_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_window_ordinal_idx\n    ON orchestration_v2_projection_turn_items(\n      thread_id, ordinal, turn_item_id, run_id, type, status, node_id, inline_work_output\n    )\n    WHERE inline_work_output >= 0\n  "
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_thread_item_counts_count_delete"
+tbl_name = "orchestration_v2_projection_turn_item_counts"
+sql = "CREATE TRIGGER orchestration_v2_thread_item_counts_count_delete\n    AFTER DELETE ON orchestration_v2_projection_turn_item_counts\n    WHEN old.run_key = ''\n      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = old.run_key)\n    BEGIN\n      UPDATE orchestration_v2_projection_thread_item_counts\n      SET item_count = item_count - old.item_count\n      WHERE thread_id = old.thread_id;\n      DELETE FROM orchestration_v2_projection_thread_item_counts\n      WHERE thread_id = old.thread_id AND item_count <= 0;\n    END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_thread_item_counts_count_insert"
+tbl_name = "orchestration_v2_projection_turn_item_counts"
+sql = "CREATE TRIGGER orchestration_v2_thread_item_counts_count_insert\n    AFTER INSERT ON orchestration_v2_projection_turn_item_counts\n    WHEN new.run_key = ''\n      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = new.run_key)\n    BEGIN\n      INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)\n      VALUES (new.thread_id, new.item_count)\n      ON CONFLICT (thread_id) DO UPDATE SET item_count = item_count + excluded.item_count;\n    END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_thread_item_counts_count_update"
+tbl_name = "orchestration_v2_projection_turn_item_counts"
+sql = "CREATE TRIGGER orchestration_v2_thread_item_counts_count_update\n    AFTER UPDATE ON orchestration_v2_projection_turn_item_counts\n    BEGIN\n      UPDATE orchestration_v2_projection_thread_item_counts\n      SET item_count = item_count - old.item_count\n      WHERE thread_id = old.thread_id\n        AND (old.run_key = ''\n          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = old.run_key));\n      INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)\n      SELECT new.thread_id, new.item_count\n      WHERE new.run_key = ''\n        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = new.run_key)\n      ON CONFLICT (thread_id) DO UPDATE SET item_count = item_count + excluded.item_count;\n      DELETE FROM orchestration_v2_projection_thread_item_counts\n      WHERE thread_id = old.thread_id AND item_count <= 0;\n    END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_turn_item_counts_delete"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE TRIGGER orchestration_v2_turn_item_counts_delete\n    AFTER DELETE ON orchestration_v2_projection_turn_items\n    BEGIN\n      UPDATE orchestration_v2_projection_turn_item_counts SET item_count = item_count - 1\n      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '');\n      DELETE FROM orchestration_v2_projection_turn_item_counts\n      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '') AND item_count <= 0;\n    END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_turn_item_counts_insert"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE TRIGGER orchestration_v2_turn_item_counts_insert\n    AFTER INSERT ON orchestration_v2_projection_turn_items\n    BEGIN\n      INSERT INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count)\n      VALUES (new.thread_id, COALESCE(new.run_id, ''), 1)\n      ON CONFLICT (thread_id, run_key) DO UPDATE SET item_count = item_count + 1;\n    END"
+
+[[objects]]
+type = "trigger"
+name = "orchestration_v2_turn_item_counts_update"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE TRIGGER orchestration_v2_turn_item_counts_update\n    AFTER UPDATE OF thread_id, run_id ON orchestration_v2_projection_turn_items\n    WHEN old.thread_id IS NOT new.thread_id OR old.run_id IS NOT new.run_id\n    BEGIN\n      UPDATE orchestration_v2_projection_turn_item_counts SET item_count = item_count - 1\n      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '');\n      DELETE FROM orchestration_v2_projection_turn_item_counts\n      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '') AND item_count <= 0;\n      INSERT INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count)\n      VALUES (new.thread_id, COALESCE(new.run_id, ''), 1)\n      ON CONFLICT (thread_id, run_key) DO UPDATE SET item_count = item_count + 1;\n    END"
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_runs"
+tbl_name = "orchestration_v2_projection_runs"
+sql = "CREATE TABLE orchestration_v2_projection_runs (\n      run_id TEXT PRIMARY KEY,\n      thread_id TEXT NOT NULL,\n      ordinal INTEGER NOT NULL,\n      provider TEXT NOT NULL,\n      provider_thread_id TEXT,\n      status TEXT NOT NULL,\n      requested_at TEXT NOT NULL,\n      completed_at TEXT,\n      payload_json TEXT NOT NULL\n    , provider_instance_id TEXT)"
+
+[[objects]]
+type = "table"
+name = "orchestration_v2_projection_thread_item_counts"
+tbl_name = "orchestration_v2_projection_thread_item_counts"
+sql = "CREATE TABLE orchestration_v2_projection_thread_item_counts (\n      thread_id TEXT PRIMARY KEY,\n      item_count INTEGER NOT NULL\n    ) WITHOUT ROWID\n  "
+
+[[objects]]
+type = "index"
+name = "orchestration_v2_projection_turn_items_thread_type_idx"
+tbl_name = "orchestration_v2_projection_turn_items"
+sql = "CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx\n    ON orchestration_v2_projection_turn_items(thread_id, type, status)\n  "

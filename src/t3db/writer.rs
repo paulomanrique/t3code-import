@@ -328,6 +328,7 @@ pub fn import(
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // The guard is repeated under the write lock, and all threads share this transaction.
         guard::require_ok(guard::check_connection(home, &tx)?)?;
+        let text_inode = guard::has_item_counts(&tx)?;
         state = snapshot_db(&tx)?;
         let mut provenance = Vec::new();
         for (index, request) in planned.iter().enumerate() {
@@ -350,7 +351,7 @@ pub fn import(
                     .push((id, format!("already in T3 as thread {owner}")));
                 continue;
             }
-            let rows = write_thread(&tx, request, project, options)?;
+            let rows = write_thread(&tx, request, project, options, text_inode)?;
             state.thread_ids.insert(id.clone());
             progress(Progress::Verifying);
             for row in &rows {
@@ -669,6 +670,7 @@ fn write_thread(
     r: &ImportRequest,
     project: &ProjectRef,
     options: &ImportOptions,
+    text_inode: bool,
 ) -> anyhow::Result<Vec<WrittenRow>> {
     let s = &r.transcript.summary;
     let id = thread_id_for(&r.provider_instance_id, &s.session_id);
@@ -751,6 +753,7 @@ fn write_thread(
             "{}",
             &mut rows,
         )?;
+        // T3's search trigger uses the payload text when search_text is NULL.
         db.execute("INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json) VALUES (?1,?2,NULL,NULL,?3,0,?4,?4,?5)", params![message_id,id,role,at,msg])?;
         rows.push(WrittenRow::capture(
             db,
@@ -843,7 +846,7 @@ fn write_thread(
     };
     let mut runtime = json!({"cwd":project.workspace_root});
     if matches!(s.provider, Provider::Claude | Provider::Codex) {
-        runtime["importedTranscripts"] = json!([source_identity(r)?]);
+        runtime["importedTranscripts"] = json!([source_identity(r, text_inode)?]);
     }
     let existing: Option<Option<String>> = db
         .query_row(
@@ -897,7 +900,7 @@ fn merge_runtime(mut existing: Value, incoming: Value) -> anyhow::Result<Value> 
     Ok(existing)
 }
 
-fn source_identity(r: &ImportRequest) -> anyhow::Result<Value> {
+fn source_identity(r: &ImportRequest, text_inode: bool) -> anyhow::Result<Value> {
     let s = &r.transcript.summary;
     let meta = s.source.metadata().with_context(|| {
         format!(
@@ -917,6 +920,12 @@ fn source_identity(r: &ImportRequest) -> anyhow::Result<Value> {
     };
     #[cfg(not(unix))]
     let (device, inode): (u64, Option<u64>) = (0, None);
+    // New T3 versions store the inode as decimal text to retain all 64 bits.
+    let inode = if text_inode {
+        json!(inode.map(|value| value.to_string()))
+    } else {
+        json!(inode)
+    };
     Ok(
         json!({"provider":s.provider.driver(),"providerInstanceId":r.provider_instance_id,"providerSessionId":s.session_id,"filePath":s.source,"size":meta.len(),"mtimeMs":millis(meta.modified()),"device":device,"inode":inode,"birthtimeMs":millis(meta.created())}),
     )
