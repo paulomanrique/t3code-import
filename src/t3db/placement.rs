@@ -1,3 +1,4 @@
+use super::home::plain;
 use std::path::{Path, PathBuf};
 
 /// Where an imported thread lives in T3: the project root, plus the worktree it
@@ -14,7 +15,10 @@ pub struct Placement {
 /// Maps a session cwd to its project. A git linked worktree maps to its main
 /// repository with `worktree_path` kept; anything else is its own root.
 pub fn resolve_placement(cwd: &Path) -> Placement {
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = cwd
+        .canonicalize()
+        .map(|p| plain(&p))
+        .unwrap_or_else(|_| cwd.to_path_buf());
     let mut placement = Placement {
         workspace_root: cwd.clone(),
         worktree_path: None,
@@ -56,7 +60,7 @@ pub fn resolve_placement(cwd: &Path) -> Placement {
             root.join(path.trim())
         };
         if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
-            if let Ok(common) = gitdir.join(common.trim()).canonicalize() {
+            if let Ok(common) = gitdir.join(common.trim()).canonicalize().map(|p| plain(&p)) {
                 // A standard linked worktree shares the main repository's .git directory.
                 if common.file_name().is_some_and(|p| p == ".git") {
                     if let Some(main) = common.parent() {

@@ -19,7 +19,7 @@ impl T3Home {
             base.join("userdata/statev2.sqlite").display()
         );
         Ok(Self {
-            base: base.canonicalize()?,
+            base: plain(&base.canonicalize()?),
         })
     }
 
@@ -32,12 +32,13 @@ impl T3Home {
     }
 
     /// The `t3` CLI that belongs to this home, if installed.
-    /// The T3 CLI used to create projects. T3's own `bin/t3` wins; otherwise the
+    /// The T3 CLI used to create projects. T3's own `bin/t3` (`bin\t3.cmd` on Windows) wins; otherwise the
     /// newest `t3` on PATH. Not simply the first one: an old global install can
     /// shadow the current one, and an old CLI writes projects to a database the
     /// running T3 no longer reads.
     pub fn cli(&self) -> Option<PathBuf> {
-        let local = self.base.join("bin/t3");
+        let launcher = if cfg!(windows) { "t3.cmd" } else { "t3" };
+        let local = self.base.join("bin").join(launcher);
         if executable(&local) {
             return Some(local);
         }
@@ -82,6 +83,31 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+/// `canonicalize` returns `\\?\` paths on Windows; T3, the window and the CLI
+/// all expect the ordinary form. Applied once where paths are canonicalized
+/// (`T3Home::detect`, `resolve_placement`), so callers get plain paths.
+pub fn plain(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let b = rest.as_bytes();
+                if b.len() >= 2
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && (b.len() == 2 || b[2] == b'\\')
+                {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// `t3 --version`, as a sortable key. Unreadable versions sort first.
 fn cli_version(cli: &Path) -> Option<CliVersion> {
     let mut cmd = std::process::Command::new(cli);
@@ -121,7 +147,8 @@ fn parse_cli_version(text: &str) -> Option<CliVersion> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cli_version;
+    use super::{T3Home, parse_cli_version, plain};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn newest_cli_version_wins() {
@@ -134,5 +161,53 @@ mod tests {
             parse_cli_version("t3 v0.0.46-nightly.20261014.999") < parse_cli_version("t3 v0.0.46-nightly.20261014.1000")
         );
         assert_eq!(parse_cli_version("garbage"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_drops_the_verbatim_prefix() {
+        let plain_str = |s: &str| plain(Path::new(s));
+        assert_eq!(
+            plain_str(r"\\?\C:\Users\A B\.t3"),
+            PathBuf::from(r"C:\Users\A B\.t3")
+        );
+        assert_eq!(
+            plain_str(r"\\?\UNC\server\share\x"),
+            PathBuf::from(r"\\server\share\x")
+        );
+        assert_eq!(plain_str(r"C:\x"), PathBuf::from(r"C:\x"));
+        assert_eq!(
+            plain_str(r"\\?\Volume{0}\x"),
+            PathBuf::from(r"\\?\Volume{0}\x")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn plain_leaves_paths_alone() {
+        assert_eq!(plain(Path::new("/tmp/x")), PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn cli_finds_the_launcher_in_the_home_bin_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("userdata")).unwrap();
+        std::fs::write(dir.path().join("userdata/statev2.sqlite"), "").unwrap();
+        let home = T3Home::detect(Some(dir.path().into())).unwrap();
+        let base = plain(&dir.path().canonicalize().unwrap());
+        assert_eq!(home.base, base);
+        std::fs::create_dir(base.join("bin")).unwrap();
+        let name = if cfg!(windows) { "t3.cmd" } else { "t3" };
+        let launcher = base.join("bin").join(name);
+        std::fs::write(&launcher, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = home.cli().unwrap();
+        assert_eq!(found, base.join("bin").join(name));
+        #[cfg(windows)]
+        assert!(!found.to_string_lossy().starts_with(r"\\?\"));
     }
 }

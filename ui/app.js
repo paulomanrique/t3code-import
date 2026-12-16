@@ -622,11 +622,37 @@ $("act-trash").addEventListener("click", openTrash);
 
 // Resizable columns, by dragging or with the arrow keys on a focused divider.
 const WIDTH = { tree: ["--tree-w", 170, 520], list: ["--list-w", 260, 760] };
+const READER_MIN = 320; // the floor of the last column in app.css
+const DIVIDERS = 2; // the two 1px dividers
+// `want` is what the user chose. `fitted` is what fit() last put on screen; it is smaller when the window is narrow.
+const want = { tree: 260, list: 400 };
+const fitted = { tree: 260, list: 400 };
+let room = Infinity; // width left for the tree and list columns together
+const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+function fit() {
+  const w = $("panes").clientWidth;
+  if (w === 0) return;
+  room = w - DIVIDERS - READER_MIN;
+  let tree = want.tree;
+  let list = want.list;
+  if (tree + list > room) {
+    list = Math.max(WIDTH.list[1], room - tree);
+    tree = Math.max(WIDTH.tree[1], Math.min(tree, room - list));
+  }
+  fitted.tree = Math.round(tree);
+  fitted.list = Math.round(list);
+  $("panes").style.setProperty("--tree-w", `${fitted.tree}px`);
+  $("panes").style.setProperty("--list-w", `${fitted.list}px`);
+}
 function setWidth(which, px) {
-  const [name, min, max] = WIDTH[which];
-  const panes = $("panes");
-  panes.style.setProperty(name, `${Math.round(Math.min(max, Math.max(min, px)))}px`);
-  store("widths", { tree: panes.style.getPropertyValue("--tree-w"), list: panes.style.getPropertyValue("--list-w") });
+  const lo = WIDTH[which][1];
+  const hi = WIDTH[which][2];
+  const upper = which === "tree" ? room - WIDTH.list[1] : room - fitted.tree;
+  want[which] = Math.round(clamp(px, lo, Math.max(lo, Math.min(hi, upper))));
+  fit();
+}
+function storeWidths() {
+  store("widths", { tree: `${want.tree}px`, list: `${want.list}px` });
 }
 for (const bar of document.querySelectorAll(".splitter")) {
   bar.tabIndex = 0;
@@ -634,25 +660,21 @@ for (const bar of document.querySelectorAll(".splitter")) {
   bar.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
-    const [name] = WIDTH[bar.dataset.split];
-    const now = parseFloat(getComputedStyle($("panes")).getPropertyValue(name));
-    setWidth(bar.dataset.split, now + (e.key === "ArrowRight" ? 16 : -16));
+    const which = bar.dataset.split;
+    setWidth(which, fitted[which] + (e.key === "ArrowRight" ? 16 : -16));
+    storeWidths();
   });
   bar.addEventListener("pointerdown", (e) => {
     const which = bar.dataset.split;
-    const panes = $("panes");
     const startX = e.clientX;
-    const start = parseFloat(getComputedStyle(panes).getPropertyValue(which === "tree" ? "--tree-w" : "--list-w"));
+    const start = fitted[which];
     bar.setPointerCapture(e.pointerId);
     bar.classList.add("dragging");
-    const move = (ev) => {
-      const w = Math.round(Math.min(which === "tree" ? 520 : 760, Math.max(which === "tree" ? 170 : 260, start + ev.clientX - startX)));
-      panes.style.setProperty(which === "tree" ? "--tree-w" : "--list-w", `${w}px`);
-    };
+    const move = (ev) => { if (ev.clientX === startX) return; setWidth(which, start + ev.clientX - startX); };
     const up = () => {
       bar.classList.remove("dragging");
       bar.removeEventListener("pointermove", move);
-      store("widths", { tree: panes.style.getPropertyValue("--tree-w"), list: panes.style.getPropertyValue("--list-w") });
+      storeWidths();
     };
     bar.addEventListener("pointermove", move);
     bar.addEventListener("pointerup", up, { once: true });
@@ -660,9 +682,13 @@ for (const bar of document.querySelectorAll(".splitter")) {
 }
 {
   const w = stored("widths", null);
-  if (w?.tree) $("panes").style.setProperty("--tree-w", w.tree);
-  if (w?.list) $("panes").style.setProperty("--list-w", w.list);
+  for (const which of ["tree", "list"]) {
+    const n = parseFloat(w?.[which]);
+    if (Number.isFinite(n)) want[which] = clamp(n, WIDTH[which][1], WIDTH[which][2]);
+  }
 }
+fit();
+window.addEventListener("resize", fit);
 
 // ----- dialogs ------------------------------------------------------------------
 

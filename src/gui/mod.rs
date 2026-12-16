@@ -652,6 +652,22 @@ mod tests {
         item.resumable = false;
         assert_eq!(session_dto(&item, Some(&snap))["blocked"], "not_resumable");
     }
+    #[test]
+    fn placement_paths_are_ordinary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = sample();
+        item.cwd = dir.path().to_path_buf();
+        let row = session_dto(&item, None);
+        let expected = t3db::home::plain(&dir.path().canonicalize().unwrap());
+        assert_eq!(row["placement"]["root"], &*expected.to_string_lossy());
+        #[cfg(windows)]
+        assert!(
+            !row["placement"]["root"]
+                .as_str()
+                .unwrap()
+                .starts_with(r"\\?\")
+        );
+    }
     #[cfg(unix)]
     #[test]
     fn non_utf8_paths_serialize_lossily() {
